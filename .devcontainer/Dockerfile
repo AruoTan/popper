@@ -1,31 +1,29 @@
-FROM node:22.22.0-bookworm-slim
+FROM aruowis-dev-base:latest
 
+ARG NODE_VERSION=22.22.0
 ARG RUST_VERSION=1.97.1
 ARG PNPM_VERSION=11.7.0
 
 USER root
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends \
-        ca-certificates curl git openssh-client sudo vim \
-    && rm -rf /var/lib/apt/lists/* \
-    && echo 'node ALL=(root) NOPASSWD:ALL' > /etc/sudoers.d/node \
-    && chmod 0440 /etc/sudoers.d/node \
-    && npm install --global pnpm@${PNPM_VERSION}
+RUN arch="$(dpkg --print-architecture)" \
+    && case "$arch" in \
+        amd64) node_arch="x64" ;; \
+        arm64) node_arch="arm64" ;; \
+        *) echo "Unsupported arch: $arch" >&2; exit 1 ;; \
+    esac \
+    && curl -fsSL "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-${node_arch}.tar.gz" \
+        | tar -xz -C /usr/local --strip-components=1 \
+    && npm install --global "pnpm@${PNPM_VERSION}"
 
-ENV CARGO_HOME=/home/node/.cargo \
-    RUSTUP_HOME=/home/node/.rustup \
-    PATH=/home/node/.cargo/bin:${PATH}
+ENV CARGO_HOME=/home/dev/.cargo \
+    RUSTUP_HOME=/home/dev/.rustup \
+    PATH=/home/dev/.cargo/bin:${PATH}
 
-# 提前创建 codex-accounts 卷的挂载路径，并设置父目录权限，避免 Docker
-# 自动创建 root 所有的父目录，导致 VS Code Server 在 postCreateCommand 执行前无法写入。
-RUN mkdir -p /home/node/.vscode-server/data/User/globalStorage/wannanbigpig.codex-accounts-manager \
-    && chown -R node:node /home/node/.vscode-server
-
-USER node
+USER dev
 RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs -o /tmp/popper-rustup.sh \
     && sh /tmp/popper-rustup.sh -y --profile minimal --no-modify-path \
         --default-toolchain ${RUST_VERSION} --component rustfmt --component rust-src \
     && rm /tmp/popper-rustup.sh \
-    && mkdir -p /home/node/.cache/popper
+    && mkdir -p /home/dev/.cache/popper
 
 WORKDIR /workspaces/popper

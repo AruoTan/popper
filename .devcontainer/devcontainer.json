@@ -6,9 +6,6 @@
     },
     "workspaceFolder": "/workspaces/popper",
     "workspaceMount": "source=${localWorkspaceFolder},target=/workspaces/popper,type=bind",
-    "remoteUser": "node",
-    "updateRemoteUserUID": true,
-    "init": true,
     "mounts": [
         {
             "source": "popper-node-modules-${devcontainerId}",
@@ -17,29 +14,16 @@
         },
         {
             "source": "dev-cache",
-            "target": "/home/node/.cache",
-            "type": "volume"
-        },
-        {
-            "source": "codex-home",
-            "target": "/home/node/.codex",
-            "type": "volume"
-        },
-        {
-            "source": "codex-accounts",
-            "target": "/home/node/.vscode-server/data/User/globalStorage/wannanbigpig.codex-accounts-manager",
+            "target": "/home/dev/.cache",
             "type": "volume"
         }
     ],
     "containerEnv": {
-        "CARGO_TARGET_DIR": "/home/node/.cache/cargo-target",
-        "PNPM_CONFIG_STORE_DIR": "/home/node/.cache/pnpm-store",
-        "CODEX_HOME": "/home/node/.codex"
+        "CARGO_TARGET_DIR": "/home/dev/.cache/cargo-target",
+        "PNPM_CONFIG_STORE_DIR": "/home/dev/.cache/pnpm-store"
     },
-    "postCreateCommand": "bash .devcontainer/setup.sh",
-    "forwardPorts": [
-        1420
-    ],
+    "postCreateCommand": "/usr/local/bin/devcontainer-post-create /workspaces/popper && bash .devcontainer/setup.sh",
+    "forwardPorts": [1420],
     "portsAttributes": {
         "1420": {
             "label": "Popper web preview",
@@ -56,12 +40,8 @@
                 "donjayamanne.githistory"
             ],
             "settings": {
-                "rust-analyzer.linkedProjects": [
-                    "src-tauri/Cargo.toml"
-                ],
-                "rust-analyzer.cargo.extraArgs": [
-                    "--locked"
-                ],
+                "rust-analyzer.linkedProjects": ["src-tauri/Cargo.toml"],
+                "rust-analyzer.cargo.extraArgs": ["--locked"],
                 "rust-analyzer.checkOnSave": false,
                 "rust-analyzer.cargo.buildScripts.enable": false,
                 "rust-analyzer.procMacro.enable": false,
