@@ -1,0 +1,489 @@
+use std::process::Command;
+pub const ICON: &[u8] = include_bytes!("../../../assets/app/png/popper-app-256x256.png");
+fn base(title: &str) -> cpui::Options {
+    let opts = cpui::Options::new(title).app_id(crate::desktop::ID);
+    match cpui::Bitmap::from_png(ICON) {
+        Ok(icon) => opts.icon(icon),
+        Err(_) => opts,
+    }
+}
+pub fn platform_name() -> &'static str {
+    std::env::consts::OS
+}
+pub fn open_external_url(url: &str) -> Result<(), String> {
+    let parsed = url::Url::parse(url).map_err(|e| e.to_string())?;
+    if !matches!(parsed.scheme(), "http" | "https")
+        || !url
+            .to_ascii_lowercase()
+            .starts_with(&format!("{}://", parsed.scheme()))
+        || parsed.host().is_none()
+    {
+        return Err("仅支持 HTTP 和 HTTPS 链接".into());
+    }
+    let tool = match platform_name() {
+        "macos" => "open",
+        "windows" => "explorer",
+        _ => "xdg-open",
+    };
+    let mut child = Command::new(tool)
+        .arg(parsed.as_str())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
+}
+pub fn copy_to_clipboard(ui: Option<&mut cpui::Ui<'_>>, text: &str) -> Result<(), String> {
+    popper_core::clipboard::write_text(text).or_else(|e| {
+        ui.ok_or(e)?.copy_text(text);
+        Ok(())
+    })
+}
+pub fn play_audio_bytes(bytes: &[u8]) -> Result<(), String> {
+    if bytes.is_empty() {
+        return Err("音频为空".into());
+    }
+    let data = bytes.to_vec();
+    std::thread::Builder::new()
+        .name("audio".into())
+        .spawn(move || play_audio(data))
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+fn play_audio(data: Vec<u8>) {
+    use std::io::Write;
+    let ext = if data.starts_with(b"RIFF") {
+        "wav"
+    } else {
+        "mp3"
+    };
+    let path = std::env::temp_dir().join(format!("popper-{}.{ext}", uuid::Uuid::new_v4()));
+    let mut file = match std::fs::File::create_new(&path) {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("{e}");
+            return;
+        }
+    };
+    let written = file.write_all(&data);
+    drop(file);
+    let players: &[(&str, &[&str])] = match platform_name() {
+        "macos" => &[("afplay", &[])],
+        "windows" => &[(
+            "powershell.exe",
+            &[
+                "-NoProfile",
+                "-STA",
+                "-Command",
+                r#"Add-Type -AssemblyName PresentationCore; $p=New-Object System.Windows.Media.MediaPlayer; $p.Open([uri]$env:POPPER_AUDIO); $p.Play(); for($i=0;$i -lt 100 -and !$p.NaturalDuration.HasTimeSpan;$i++){Start-Sleep -Milliseconds 100}; Start-Sleep -Milliseconds ([int]$p.NaturalDuration.TimeSpan.TotalMilliseconds); $p.Close()"#,
+            ],
+        )],
+        _ => &[
+            ("ffplay", &["-nodisp", "-autoexit", "-loglevel", "error"]),
+            ("mpv", &["--no-video"]),
+            ("aplay", &[]),
+            ("paplay", &[]),
+        ],
+    };
+    if written.is_err()
+        || !players.iter().any(|(program, args)| {
+            let mut cmd = Command::new(program);
+            cmd.args(*args);
+            if cfg!(windows) {
+                cmd.env("POPPER_AUDIO", &path);
+            } else {
+                cmd.arg(&path);
+            }
+            cmd.status().is_ok_and(|s| s.success())
+        })
+    {
+        eprintln!("词典音频播放失败")
+    }
+    if let Err(e) = std::fs::remove_file(path) {
+        eprintln!("{e}")
+    }
+}
+pub fn window_options(title: &str, toolbar: bool) -> cpui::Options {
+    if toolbar {
+        toolbar_window_options(title)
+    } else {
+        base(title)
+    }
+}
+pub fn toolbar_window_options(title: &str) -> cpui::Options {
+    base(title)
+        .decorations(false)
+        .transparent(true)
+        .always_on_top(true)
+        .skip_taskbar(true)
+        .focused(false)
+        .resizable(false)
+}
+pub fn quick_ask_window_options() -> cpui::Options {
+    toolbar_window_options("快捷提问")
+        .focused(true)
+        .size(560, 224)
+        .centered()
+}
+pub fn result_window_options(title: &str, pinned: bool, size: (f32, f32)) -> cpui::Options {
+    base(title)
+        .decorations(false)
+        .transparent(true)
+        .always_on_top(pinned)
+        .resizable(true)
+        .min_size(400, 260)
+        .size(size.0, size.1)
+        .centered()
+}
+pub fn settings_window_options() -> cpui::Options {
+    base("Popper 设置")
+        .resizable(true)
+        .min_size(840, 560)
+        .size(1020, 680)
+        .centered()
+}
+
+fn placement(x: f64, y: f64, top: f64, (w, h): (f64, f64), [l, t, r, b]: [f64; 4]) -> (f64, f64) {
+    let below = y + 10.;
+    let vertical = if below + h > b - 8. {
+        top - h - 10.
+    } else {
+        below
+    };
+    (
+        x.clamp(l + 8., (r - w - 8.).max(l + 8.)),
+        vertical.clamp(t + 8., (b - h - 8.).max(t + 8.)),
+    )
+}
+
+use parking_lot::Mutex;
+static LAST_POSITION: Mutex<Option<[f64; 5]>> = Mutex::new(None);
+pub fn reset_toolbar_position() {
+    *LAST_POSITION.lock() = None;
+}
+pub fn clear_toolbar_native() {
+    reset_toolbar_position();
+    native::clear();
+}
+pub use native::{point_inside_toolbar, position_toolbar_at_selection, sync_toolbar_native};
+
+#[cfg(not(windows))]
+mod native {
+    use super::*;
+    static TOOLBAR_LOGICAL_RECT: Mutex<Option<(f32, f32, f32, f32)>> = Mutex::new(None);
+    pub fn clear() {
+        *TOOLBAR_LOGICAL_RECT.lock() = None;
+    }
+    pub fn sync_toolbar_native(ui: &cpui::Ui<'_>, _input_mode: bool) {
+        let (w, h) = ui.window_size();
+        *TOOLBAR_LOGICAL_RECT.lock() = ui.window_position().map(|(x, y)| (x, y, w, h));
+    }
+    pub fn point_inside_toolbar(x: f64, y: f64) -> bool {
+        TOOLBAR_LOGICAL_RECT.lock().is_some_and(|(l, t, w, h)| {
+            x >= l as f64 && x <= (l + w) as f64 && y >= t as f64 && y <= (t + h) as f64
+        })
+    }
+    pub fn position_toolbar_at_selection(ui: &mut cpui::Ui<'_>, x: f64, y: f64, top: f64) {
+        let (w, h) = ui.window_size();
+        let key = [x, y, top, w.into(), h.into()];
+        if *LAST_POSITION.lock() == Some(key) {
+            return;
+        }
+        let Some(m) = ui.monitors().iter().min_by(|a, b| {
+            let distance = |m: &cpui::Monitor| {
+                let r = m.bounds;
+                let (x, y) = (x as f32, y as f32);
+                (x - x.clamp(r.x, r.x + r.w)).hypot(y - y.clamp(r.y, r.y + r.h))
+            };
+            distance(a).total_cmp(&distance(b))
+        }) else {
+            return;
+        };
+        let r = m.work_area;
+        let (x, y) = placement(
+            x,
+            y,
+            top,
+            (w.into(), h.into()),
+            [r.x, r.y, r.x + r.w, r.y + r.h].map(f64::from),
+        );
+        ui.set_window_position(x as f32, y as f32);
+        *LAST_POSITION.lock() = Some(key);
+    }
+}
+
+#[cfg(windows)]
+mod native {
+    use super::*;
+    use cpui::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use std::sync::atomic::{AtomicIsize, Ordering};
+    use windows::Win32::{
+        Foundation::{HWND, POINT, RECT},
+        Graphics::Gdi::*,
+        UI::WindowsAndMessaging::*,
+    };
+    static TOOLBAR_HWND: AtomicIsize = AtomicIsize::new(0);
+    static STYLE: Mutex<Option<(isize, bool)>> = Mutex::new(None);
+    fn handle(ui: &cpui::Ui<'_>) -> Option<isize> {
+        let RawWindowHandle::Win32(h) = ui.window_handle().ok()?.as_raw() else {
+            return None;
+        };
+        Some(h.hwnd.get())
+    }
+    pub fn clear() {
+        TOOLBAR_HWND.store(0, Ordering::Release);
+        *STYLE.lock() = None;
+    }
+    pub fn sync_toolbar_native(ui: &cpui::Ui<'_>, input_mode: bool) {
+        let Some(id) = handle(ui) else { return };
+        TOOLBAR_HWND.store(id, Ordering::Release);
+        let previous = *STYLE.lock();
+        if previous == Some((id, input_mode)) {
+            return;
+        }
+        let hwnd = HWND(id as _);
+        unsafe {
+            let mut style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 | WS_EX_TOOLWINDOW.0;
+            let mut flags = SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED;
+            if input_mode {
+                style &= !WS_EX_NOACTIVATE.0;
+            } else {
+                style |= WS_EX_NOACTIVATE.0;
+                flags |= SWP_NOACTIVATE;
+            }
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style as isize);
+            if SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, flags).is_err() {
+                return;
+            }
+            if input_mode && previous == Some((id, false)) {
+                let _ = SetForegroundWindow(hwnd);
+            }
+        }
+        *STYLE.lock() = Some((id, input_mode));
+    }
+    pub fn point_inside_toolbar(x: f64, y: f64) -> bool {
+        let id = TOOLBAR_HWND.load(Ordering::Acquire);
+        let hwnd = HWND(id as _);
+        let mut r = RECT::default();
+        unsafe {
+            id != 0
+                && IsWindowVisible(hwnd).as_bool()
+                && GetWindowRect(hwnd, &mut r).is_ok()
+                && x >= r.left as f64 - 2.
+                && x <= r.right as f64 + 2.
+                && y >= r.top as f64 - 2.
+                && y <= r.bottom as f64 + 2.
+        }
+    }
+    pub fn position_toolbar_at_selection(ui: &mut cpui::Ui<'_>, x: f64, y: f64, top: f64) {
+        let Some(id) = handle(ui) else { return };
+        let hwnd = HWND(id as _);
+        unsafe {
+            let mut r = RECT::default();
+            if GetWindowRect(hwnd, &mut r).is_err() {
+                return;
+            }
+            let (w, h) = ((r.right - r.left) as f64, (r.bottom - r.top) as f64);
+            let key = [x, y, top, w, h];
+            if *LAST_POSITION.lock() == Some(key) {
+                return;
+            }
+            let monitor = MonitorFromPoint(
+                POINT {
+                    x: x.round() as i32,
+                    y: y.round() as i32,
+                },
+                MONITOR_DEFAULTTONEAREST,
+            );
+            let mut info = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if !GetMonitorInfoW(monitor, &mut info).as_bool() {
+                return;
+            }
+            let a = info.rcWork;
+            let (x, y) = placement(
+                x,
+                y,
+                top,
+                (w, h),
+                [a.left, a.top, a.right, a.bottom].map(f64::from),
+            );
+            if SetWindowPos(
+                hwnd,
+                Some(HWND_TOPMOST),
+                x.round() as i32,
+                y.round() as i32,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOACTIVATE,
+            )
+            .is_ok()
+            {
+                *LAST_POSITION.lock() = Some(key);
+            }
+        }
+    }
+}
+
+pub use auto_start::{is_auto_start_enabled, set_auto_start_enabled};
+
+#[cfg(windows)]
+mod auto_start {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::{
+        Win32::{Foundation::ERROR_FILE_NOT_FOUND, System::Registry::*},
+        core::{PCWSTR, w},
+    };
+
+    const RUN: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
+    const NAME: PCWSTR = w!("Popper");
+
+    pub fn is_auto_start_enabled() -> bool {
+        unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                RUN,
+                NAME,
+                RRF_RT_REG_SZ,
+                None,
+                None,
+                None,
+            )
+            .is_ok()
+        }
+    }
+
+    pub fn set_auto_start_enabled(enabled: bool) -> Result<(), String> {
+        let mut key = HKEY::default();
+        let result = if enabled {
+            let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+            let quote = b'"' as u16;
+            let command: Vec<u8> = std::iter::once(quote)
+                .chain(exe.as_os_str().encode_wide())
+                .chain([quote, 0])
+                .flat_map(u16::to_le_bytes)
+                .collect();
+            unsafe {
+                RegCreateKeyExW(
+                    HKEY_CURRENT_USER,
+                    RUN,
+                    None,
+                    PCWSTR::null(),
+                    REG_OPTION_NON_VOLATILE,
+                    KEY_SET_VALUE,
+                    None,
+                    &mut key,
+                    None,
+                )
+                .ok()
+                .map_err(|e| e.to_string())?;
+                RegSetValueExW(key, NAME, None, REG_SZ, Some(&command))
+            }
+        } else {
+            let open =
+                unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, RUN, None, KEY_SET_VALUE, &mut key) };
+            if open == ERROR_FILE_NOT_FOUND {
+                return Ok(());
+            }
+            open.ok().map_err(|e| e.to_string())?;
+            unsafe { RegDeleteValueW(key, NAME) }
+        };
+        unsafe {
+            let _ = RegCloseKey(key);
+        }
+        if !enabled && result == ERROR_FILE_NOT_FOUND {
+            return Ok(());
+        }
+        result.ok().map_err(|e| e.to_string())
+    }
+}
+
+#[cfg(unix)]
+mod auto_start {
+    use crate::desktop::ID;
+    use std::{env, fs, io::ErrorKind, path::PathBuf};
+
+    fn entry_path() -> Option<PathBuf> {
+        let home = || {
+            env::var_os("HOME")
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+        };
+        #[cfg(target_os = "macos")]
+        let path = home()?
+            .join("Library/LaunchAgents")
+            .join(format!("{ID}.plist"));
+        #[cfg(not(target_os = "macos"))]
+        let path = env::var_os("XDG_CONFIG_HOME")
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| home().map(|p| p.join(".config")))?
+            .join("autostart")
+            .join(format!("{ID}.desktop"));
+        Some(path)
+    }
+
+    pub fn is_auto_start_enabled() -> bool {
+        entry_path().is_some_and(|path| path.is_file())
+    }
+
+    pub fn set_auto_start_enabled(enabled: bool) -> Result<(), String> {
+        let path = entry_path().ok_or("无法确定自启动配置目录")?;
+        if !enabled {
+            return match fs::remove_file(path) {
+                Err(e) if e.kind() != ErrorKind::NotFound => Err(e.to_string()),
+                _ => Ok(()),
+            };
+        }
+        let exe = env::current_exe().map_err(|e| e.to_string())?;
+        let exe = exe.to_str().ok_or("程序路径不是有效的 UTF-8")?;
+        fs::create_dir_all(path.parent().unwrap())
+            .and_then(|_| fs::write(path, entry(exe)))
+            .map_err(|e| e.to_string())
+    }
+
+    #[cfg(target_os = "macos")]
+    fn entry(exe: &str) -> String {
+        let exe = exe
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;");
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key><string>{ID}</string>
+    <key>ProgramArguments</key><array><string>{exe}</string></array>
+    <key>RunAtLoad</key><true/>
+</dict>
+</plist>
+"#
+        )
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn entry(exe: &str) -> String {
+        // Desktop entries decode string escapes before parsing Exec arguments.
+        let exe = exe
+            .replace('\\', r"\\")
+            .replace('"', r#"\""#)
+            .replace('$', r"\$")
+            .replace('`', r"\`")
+            .replace('\\', r"\\")
+            .replace('%', "%%")
+            .replace('\n', r"\n")
+            .replace('\r', r"\r");
+        format!(
+            r#"[Desktop Entry]
+Type=Application
+Name=Popper
+Exec="{exe}"
+X-GNOME-Autostart-enabled=true
+"#
+        )
+    }
+}

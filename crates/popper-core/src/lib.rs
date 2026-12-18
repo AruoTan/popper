@@ -1,0 +1,17 @@
+pub mod action_sink;
+pub mod actions;
+pub mod app_paths;
+pub mod atomic_file;
+pub mod clipboard;
+pub mod dictionary;
+pub mod dsh_transport;
+pub mod eudic;
+pub mod local_secrets;
+pub mod models;
+pub mod openai_protocol;
+pub mod openai_transport;
+pub mod quick_ask;
+pub mod selection;
+pub mod settings;
+pub mod startup;
+pub mod thinking;

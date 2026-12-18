@@ -1,0 +1,4 @@
+[workspace]
+resolver = "2"
+members = ["crates/popper-core", "crates/popper-cpui"]
+exclude = ["src-tauri"]

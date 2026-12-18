@@ -12,6 +12,11 @@
         "pnpm": ">=11.0.0"
     },
     "scripts": {
+        "build:cpui": "cargo build -p popper-cpui --bin popper --release",
+        "package:portable:cpui": "node scripts/package-cpui-portable.mjs --build",
+        "package:portable:cpui:windows": "pwsh -NoProfile -File apps/windows/scripts/package-cpui-portable.ps1 -Build",
+        "build:cpui:windows:xwin": "cargo xwin build -p popper-cpui --bin popper --release --target x86_64-pc-windows-msvc",
+        "package:portable:cpui:windows:xwin": "node scripts/package-cpui-portable.mjs --build --xwin --target x86_64-pc-windows-msvc",
         "tauri": "node scripts/tauri.mjs",
         "dev": "node scripts/tauri.mjs dev --config src-tauri/tauri.dev.conf.json --target aarch64-apple-darwin",
         "dev:windows": "node scripts/tauri.mjs dev --config src-tauri/tauri.dev.conf.json --target x86_64-pc-windows-msvc",

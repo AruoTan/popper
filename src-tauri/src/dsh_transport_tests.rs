@@ -1664,7 +1664,7 @@ async fn attachments_upload_binary_files_and_submit_receipts_in_the_same_session
 async fn images_use_native_media_parts_and_do_not_upload_as_generic_files() {
     use base64::Engine;
     let gateway = mock_gateway(false, false).await;
-    let bytes = include_bytes!("../../assets/popper.png");
+    let bytes = include_bytes!("../../assets/app/png/popper-app-256x256.png");
     let image = crate::quick_ask::Attachment {
         name: "photo.png".into(),
         mime: "image/png".into(),

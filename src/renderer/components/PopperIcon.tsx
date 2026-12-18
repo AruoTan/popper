@@ -1,6 +1,6 @@
 import type { JSX } from "react";
 
-import appIcon from "../../../assets/popper.png";
+import appIcon from "../../../assets/app/png/popper-app-256x256.png";
 
 export function PopperIcon({ size = 24 }: { size?: number }): JSX.Element {
   return (

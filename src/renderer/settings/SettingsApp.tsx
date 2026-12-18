@@ -55,7 +55,7 @@ import {
   type JSX,
 } from "react";
 import { DictionarySettings } from "./DictionarySettings";
-import appIcon from "../../../assets/popper.png";
+import appIcon from "../../../assets/app/png/popper-app-256x256.png";
 
 import {
   APP_NAME,

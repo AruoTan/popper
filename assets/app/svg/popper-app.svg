@@ -1,0 +1,83 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <defs>
+    <clipPath id="squircle-clip">
+      <rect x="32" y="32" width="960" height="960" rx="221" ry="221"/>
+    </clipPath>
+    <clipPath id="p-clip">
+      <path d="M242 264 A92 92 0 0 1 334 172 H548 A250 250 0 0 1 548 672 H420 V750 A104 104 0 0 1 316 854 H242 Z"/>
+    </clipPath>
+    <linearGradient id="bg-grad" x1="32" y1="32" x2="992" y2="992" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0354d8"/>
+      <stop offset="55%" stop-color="#0148c3"/>
+      <stop offset="100%" stop-color="#013cb3"/>
+    </linearGradient>
+    <linearGradient id="blob-grad" x1="32" y1="32" x2="520" y2="560" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0b84ff"/>
+      <stop offset="100%" stop-color="#0068f6"/>
+    </linearGradient>
+    <linearGradient id="p-base-grad" x1="340" y1="172" x2="760" y2="690" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#2987ff"/>
+      <stop offset="100%" stop-color="#146ef7"/>
+    </linearGradient>
+    <linearGradient id="p-shadow-grad" x1="420" y1="470" x2="640" y2="672" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#034cc7"/>
+      <stop offset="100%" stop-color="#085ee0"/>
+    </linearGradient>
+    <linearGradient id="p-top-glass" x1="242" y1="172" x2="480" y2="420" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#5da5fc"/>
+      <stop offset="100%" stop-color="#4895fb"/>
+    </linearGradient>
+    <linearGradient id="p-stem-glass" x1="242" y1="320" x2="420" y2="760" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#8ec2fe"/>
+      <stop offset="100%" stop-color="#7bb5fc"/>
+    </linearGradient>
+    <linearGradient id="p-foot-white" x1="242" y1="704" x2="420" y2="854" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="100%" stop-color="#f3f8ff"/>
+    </linearGradient>
+    <linearGradient id="bubble-grad" x1="366" y1="330" x2="642" y2="580" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="100%" stop-color="#e7f1fe"/>
+    </linearGradient>
+    <filter id="p-drop" x="-15%" y="-15%" width="135%" height="135%">
+      <feGaussianBlur in="SourceAlpha" stdDeviation="18" result="blur"/>
+      <feOffset in="blur" dx="-4" dy="14" result="offset"/>
+      <feColorMatrix in="offset" type="matrix" values="0 0 0 0 0  0 0 0 0 0.09  0 0 0 0 0.35  0 0 0 0.38 0" result="shadow"/>
+      <feMerge>
+        <feMergeNode in="shadow"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+    <filter id="fg-drop" x="-20%" y="-20%" width="145%" height="145%">
+      <feGaussianBlur in="SourceAlpha" stdDeviation="10" result="blur"/>
+      <feOffset in="blur" dx="-2" dy="8" result="offset"/>
+      <feColorMatrix in="offset" type="matrix" values="0 0 0 0 0  0 0 0 0 0.13  0 0 0 0 0.44  0 0 0 0.28 0" result="shadow"/>
+      <feMerge>
+        <feMergeNode in="shadow"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+  </defs>
+
+  <g clip-path="url(#squircle-clip)">
+    <rect x="32" y="32" width="960" height="960" fill="url(#bg-grad)"/>
+    <circle cx="138" cy="195" r="432" fill="url(#blob-grad)"/>
+
+    <g filter="url(#p-drop)">
+      <path d="M242 264 A92 92 0 0 1 334 172 H548 A250 250 0 0 1 548 672 H420 V750 A104 104 0 0 1 316 854 H242 Z" fill="url(#p-base-grad)"/>
+    </g>
+
+    <g clip-path="url(#p-clip)">
+      <path d="M420 512 H630 L470 672 H420 Z" fill="url(#p-shadow-grad)"/>
+      <path d="M242 172 H548 L242 478 Z" fill="url(#p-top-glass)"/>
+      <path d="M242 478 L378 342 H420 V854 H242 Z" fill="url(#p-stem-glass)"/>
+      <path d="M242 822 C264 716 332 668 420 668 V854 H242 Z" fill="#cfe4fe"/>
+      <path d="M242 854 C256 750 326 704 420 704 V854 H242 Z" fill="url(#p-foot-white)"/>
+    </g>
+
+    <g filter="url(#fg-drop)">
+      <path d="M366 370 A40 40 0 0 1 406 330 H520 C538 330 546 344 564 348 C592 353 614 375 619 403 C622 421 642 428 642 444 V484 A40 40 0 0 1 602 524 H478 L428 574 C422 580 414 577 414 569 V528 Q414 524 410 524 A40 40 0 0 1 366 484 Z" fill="url(#bubble-grad)"/>
+      <path d="M646 234 C652 282 684 314 732 320 C684 326 652 358 646 406 C640 358 608 326 560 320 C608 314 640 282 646 234 Z" fill="#ffffff"/>
+    </g>
+  </g>
+</svg>
