@@ -2,14 +2,13 @@ use parking_lot::Mutex;
 use popper_core::{
     action_sink::ActionEventSink,
     dictionary::DictionarySnapshot,
-    dsh_transport::DshSessionState,
-    models::{ActionStreamEvent, ConnectionTestResult, SyncModelsResult},
+    models::{ActionStreamEvent, ConnectionTestResult},
     selection::{SelectionEvent, SelectionMonitor},
 };
 use std::sync::{Arc, mpsc::Sender};
 
-#[allow(dead_code)] // Page-specific replies are consumed as the corresponding views land.
 pub enum UiEvent {
+    OutputError(String),
     ActionStream {
         window_label: String,
         event: ActionStreamEvent,
@@ -21,18 +20,10 @@ pub enum UiEvent {
     Selection(SelectionEvent),
     SelectionMonitorError(Option<String>),
     AccessibilityChanged(bool),
-    ProviderTested {
-        provider_id: String,
+    DraftProviderProbed {
+        sync: bool,
+        started: std::time::Instant,
         result: ConnectionTestResult,
-    },
-    ProviderModelsSynced {
-        provider_id: String,
-        result: SyncModelsResult,
-    },
-    DshSessionLoaded {
-        session_id: String,
-        provider_id: String,
-        state: Result<DshSessionState, String>,
     },
     EudicBooksLoaded {
         session_id: String,

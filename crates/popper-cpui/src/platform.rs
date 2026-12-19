@@ -36,9 +36,51 @@ pub fn open_external_url(url: &str) -> Result<(), String> {
 }
 pub fn copy_to_clipboard(ui: Option<&mut cpui::Ui<'_>>, text: &str) -> Result<(), String> {
     popper_core::clipboard::write_text(text).or_else(|e| {
-        ui.ok_or(e)?.copy_text(text);
-        Ok(())
+        if let Some(ui) = ui {
+            ui.copy_text(text);
+            return Ok(());
+        }
+        #[cfg(target_os = "linux")]
+        return copy_linux_clipboard(text).map_err(|err| format!("{e}；{err}"));
+        #[cfg(not(target_os = "linux"))]
+        Err(e)
     })
+}
+
+#[cfg(target_os = "linux")]
+fn copy_linux_clipboard(text: &str) -> Result<(), String> {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let mut errors = Vec::new();
+    for (program, args) in [
+        ("wl-copy", &[][..]),
+        ("xclip", &["-selection", "clipboard"][..]),
+        ("xsel", &["--clipboard", "--input"][..]),
+    ] {
+        let mut child = match Command::new(program)
+            .args(args)
+            .stdin(Stdio::piped())
+            .spawn()
+        {
+            Ok(child) => child,
+            Err(err) => {
+                errors.push(format!("{program} 启动失败：{err}"));
+                continue;
+            }
+        };
+        let written = child.stdin.take().unwrap().write_all(text.as_bytes());
+        // 即使写入失败，也要在关闭 stdin 后回收子进程。
+        match (written, child.wait()) {
+            (_, Err(err)) => errors.push(format!("等待 {program} 退出失败：{err}")),
+            (_, Ok(status)) if !status.success() => {
+                errors.push(format!("{program} 退出异常：{status}"))
+            }
+            (Err(err), _) => errors.push(format!("写入 {program} 失败：{err}")),
+            (Ok(()), Ok(_)) => return Ok(()),
+        }
+    }
+    Err(format!("Linux 剪贴板写入失败：{}", errors.join("；")))
 }
 pub fn play_audio_bytes(bytes: &[u8]) -> Result<(), String> {
     if bytes.is_empty() {
@@ -486,4 +528,67 @@ X-GNOME-Autostart-enabled=true
 "#
         )
     }
+}
+
+pub fn replace_selection_with_text(
+    text: &str,
+    sink: crate::bridge::CpuiActionSink,
+) -> Result<(), String> {
+    copy_to_clipboard(None, text)?;
+    std::thread::Builder::new()
+        .spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(40));
+            if !paste_selection() {
+                sink.send(crate::bridge::UiEvent::OutputError(
+                    "无法模拟粘贴，结果已复制".into(),
+                ));
+            }
+        })
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+#[cfg(windows)]
+fn paste_selection() -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::*;
+    let key = |vk, flags| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: vk,
+                dwFlags: flags,
+                ..Default::default()
+            },
+        },
+    };
+    let inputs = [
+        key(VK_CONTROL, Default::default()),
+        key(VK_V, Default::default()),
+        key(VK_V, KEYEVENTF_KEYUP),
+        key(VK_CONTROL, KEYEVENTF_KEYUP),
+    ];
+    unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) == inputs.len() as u32 }
+}
+
+#[cfg(target_os = "macos")]
+fn paste_selection() -> bool {
+    Command::new("osascript")
+        .args([
+            "-e",
+            r#"tell application "System Events" to keystroke "v" using command down"#,
+        ])
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn paste_selection() -> bool {
+    Command::new("xdotool")
+        .args(["key", "--clearmodifiers", "ctrl+v"])
+        .status()
+        .is_ok_and(|s| s.success())
+        || Command::new("wtype")
+            .args(["-M", "ctrl", "-P", "v", "-p", "v", "-m", "ctrl"])
+            .status()
+            .is_ok_and(|s| s.success())
 }

@@ -1314,7 +1314,38 @@ impl ActionService {
         provider_id: &str,
         check_stream: bool,
     ) -> ConnectionTestResult {
-        match self.fetch_models(provider_id, check_stream).await {
+        Self::probe_result(self.fetch_models(provider_id, check_stream).await)
+    }
+
+    pub async fn probe_provider_draft(
+        &self,
+        mut provider: ProviderConfig,
+        api_key: String,
+        check_stream: bool,
+    ) -> ConnectionTestResult {
+        provider.base_url = provider.base_url.trim().to_owned();
+        let invalid = |msg: &str| ConnectionTestResult {
+            ok: false,
+            models: vec![],
+            message: Some(msg.into()),
+            status: None,
+        };
+        if !url::Url::parse(&provider.base_url)
+            .is_ok_and(|u| matches!(u.scheme(), "http" | "https"))
+        {
+            return invalid("请先填写有效的 API Base URL");
+        }
+        if provider.requires_api_key() && api_key.trim().is_empty() {
+            return invalid("请先输入 API Key");
+        }
+        Self::probe_result(
+            self.fetch_models_for_provider(&provider, api_key.trim(), check_stream)
+                .await,
+        )
+    }
+
+    fn probe_result(result: Result<Vec<ProviderModel>, RuntimeFailure>) -> ConnectionTestResult {
+        match result {
             Ok(models) => ConnectionTestResult {
                 ok: true,
                 models,
@@ -1418,7 +1449,9 @@ impl ActionService {
                     prepared,
                     success,
                     1,
-                    if prepared.session_data.route.thinking.mode != ThinkingMode::Off
+                    if prepared.session_data.route.thinking.mode == ThinkingMode::Auto {
+                        ThinkingControlStatus::ProviderDefault
+                    } else if prepared.session_data.route.thinking.mode != ThinkingMode::Off
                         || prepared.session_data.route.thinking.capability.as_ref()
                             .is_some_and(|cap| cap.supports_off)
                     {
@@ -1437,7 +1470,9 @@ impl ActionService {
                 prepared,
                 success,
                 1,
-                if applied.is_some() {
+                if prepared.session_data.route.thinking.mode == ThinkingMode::Auto {
+                    ThinkingControlStatus::ProviderDefault
+                } else if applied.is_some() {
                     ThinkingControlStatus::Applied
                 } else {
                     ThinkingControlStatus::Omitted
@@ -1872,11 +1907,20 @@ impl ActionService {
             .ok_or_else(|| {
                 RuntimeFailure::new("API_KEY_MISSING", "请先为服务商保存 API Key", false)
             })?;
+        self.fetch_models_for_provider(&provider, &api_key, check_stream)
+            .await
+    }
+    async fn fetch_models_for_provider(
+        &self,
+        provider: &ProviderConfig,
+        api_key: &str,
+        check_stream: bool,
+    ) -> Result<Vec<ProviderModel>, RuntimeFailure> {
         if provider.kind == crate::models::ProviderKind::Dsh {
             let result = if check_stream {
-                self.inner.dsh.check_connection(&provider, &api_key).await
+                self.inner.dsh.check_connection(provider, api_key).await
             } else {
-                self.inner.dsh.fetch_models(&provider, &api_key).await
+                self.inner.dsh.fetch_models(provider, api_key).await
             };
             return result.map_err(runtime_failure_from_transport);
         }
@@ -1887,14 +1931,12 @@ impl ActionService {
                 .client
                 .get(endpoint)
                 .header(header::ACCEPT, "application/json")
-                .bearer_auth(&api_key)
+                .bearer_auth(api_key)
                 .send()
                 .await
                 .map_err(classify_reqwest_error)?;
             if !response.status().is_success() {
-                return Err(
-                    model_http_failure(response, &api_key, &CancellationToken::new()).await,
-                );
+                return Err(model_http_failure(response, api_key, &CancellationToken::new()).await);
             }
             let bytes = read_model_response_limited(
                 response,

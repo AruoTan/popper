@@ -510,6 +510,7 @@ fn reconcile_fixed_ask_route(fixed_ask: &mut Option<ActionDefinition>) {
         ask.provider_id = Some(String::new());
         ask.model_id = Some(String::new());
         ask.thinking_mode = crate::models::ThinkingMode::Off;
+        ask.output_mode = crate::models::ActionOutputMode::Popup;
         ask.enabled = true;
     }
 }
@@ -566,6 +567,7 @@ fn heal_orphan_provider_references(settings: &mut AppSettings) {
             action.provider_id = Some(String::new());
             action.model_id = Some(String::new());
             action.thinking_mode = crate::models::ThinkingMode::Off;
+            action.output_mode = crate::models::ActionOutputMode::Popup;
         } else {
             let provider_id = action.provider_id.as_deref().unwrap_or("").trim();
             let model_id = action.model_id.as_deref().unwrap_or("").trim();

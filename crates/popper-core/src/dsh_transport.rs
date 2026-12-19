@@ -698,7 +698,7 @@ impl DshService {
                     {
                         Some("none")
                     }
-                    ThinkingMode::Off => None,
+                    ThinkingMode::Auto | ThinkingMode::Off => None,
                     ThinkingMode::Minimal => Some("minimal"),
                     ThinkingMode::Low => Some("low"),
                     ThinkingMode::Medium => Some("medium"),

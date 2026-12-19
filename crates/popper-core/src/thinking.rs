@@ -334,6 +334,9 @@ fn level_api_str(level: ThinkingLevel) -> &'static str {
 }
 
 pub fn resolve_body_control(plan: &ThinkingRequestPlan) -> Option<ThinkingBodyControl> {
+    if plan.mode == ThinkingMode::Auto {
+        return None;
+    }
     let capability = plan.capability.as_ref()?;
     let dialect = capability.dialect?;
     let mode = clamp_thinking_mode(plan.mode, &plan.levels);

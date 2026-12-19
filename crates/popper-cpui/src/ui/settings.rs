@@ -3,10 +3,7 @@ use crate::{app::PopperApp, bridge::UiEvent, platform};
 use cpui::IconName;
 use cpui::{KeyCode, Ui};
 use popper_core::{action_sink::ActionEventSink, models::*, selection::SelectionMonitor};
-use std::{
-    collections::{HashMap, HashSet},
-    time::Instant,
-};
+use std::time::Instant;
 
 #[derive(Default)]
 pub struct SettingsUiState {
@@ -17,24 +14,19 @@ pub struct SettingsUiState {
     auto_start: Option<bool>,
     screen_edit: Option<bool>,
     capture: Option<CaptureSettings>,
-    models: HashMap<String, String>,
-    key: Option<(String, String)>,
     confirm: Option<String>,
     pub status: String,
-    pub tests: HashMap<String, Instant>,
-    pub syncing: HashSet<String>,
     shortcut: Option<String>,
     recording: bool,
-    provider: ProviderForm,
-    action: Option<ActionDefinition>,
+    pub(crate) provider: ProviderForm,
+    pub(crate) action: Option<ActionDefinition>,
     application: String,
     token: String,
     eudic: Option<bool>,
 }
 impl SettingsUiState {
     pub fn close(&mut self) {
-        self.key = None;
-        self.provider.id = None;
+        self.provider = ProviderForm::default();
         self.shortcut = None;
         self.auto_start = None;
         self.screen_edit = None;
@@ -94,7 +86,7 @@ pub fn show(ui: &mut Ui<'_>, a: &mut PopperApp) {
     if let Some(f) = a.settings_focus.take() {
         a.settings_ui.close();
         ui.close_dialog("add-provider");
-        ui.close_dialog("provider-config");
+        ui.close_dialog("delete-provider");
         ui.close_dialog("about-popper");
         a.settings_ui.search.clear();
         ui.close_dialog("action-editor");
@@ -374,7 +366,7 @@ fn search_results(ui: &mut Ui<'_>, s: &mut SettingsUiState, width: f32) {
             ("默认模型", "default ai model", Actions, ActionPage::Actions),
             (
                 "划词动作",
-                "selection actions 全局弹窗",
+                "selection actions 快捷提问",
                 Actions,
                 ActionPage::Actions,
             ),
@@ -569,20 +561,37 @@ fn record(s: cpui::Shortcut) -> String {
 
 fn shortcut(ui: &mut Ui<'_>, a: &mut PopperApp) {
     if a.settings_ui.shortcut.is_none() {
-        ui.row().w_fill().gap(6).children(|ui| {
-            kbd(ui, &a.public_settings.quick_ask_shortcut);
-            if ui
-                .button("修改")
-                .tooltip("修改")
-                .icon(IconName::Edit)
-                .icon_only()
-                .small()
-                .ghost()
-                .clicked()
-            {
-                a.settings_ui.shortcut = Some(a.public_settings.quick_ask_shortcut.clone());
-            }
-        });
+        let t = ui.theme();
+        ui.row()
+            .w_fill()
+            .h(t.control_height)
+            .px(12)
+            .gap(8)
+            .items_center()
+            .bg_surface()
+            .bordered()
+            .rounded(t.radius)
+            .children(|ui| {
+                let text = &a.public_settings.quick_ask_shortcut;
+                ui.text(if text.is_empty() {
+                    "未设置".to_owned()
+                } else {
+                    text.replace('+', " + ")
+                })
+                .truncate();
+                ui.spacer();
+                if ui
+                    .button("修改")
+                    .tooltip("修改")
+                    .icon(IconName::Edit)
+                    .icon_only()
+                    .small()
+                    .ghost()
+                    .clicked()
+                {
+                    a.settings_ui.shortcut = Some(a.public_settings.quick_ask_shortcut.clone());
+                }
+            });
         if let Some(err) = &a.diagnostics.shortcut {
             ui.text(err).text_sm().w_fill();
         }
@@ -1024,7 +1033,14 @@ fn filter(ui: &mut Ui<'_>, a: &mut PopperApp) {
     }
 }
 #[derive(Default)]
-struct ProviderForm {
+pub(crate) struct ProviderForm {
+    api_key: String,
+    original_api_key: Option<String>,
+    model_input: String,
+    pub(crate) models: Vec<(ProviderModel, bool)>,
+    pub(crate) testing: Option<Instant>,
+    pub(crate) syncing: Option<Instant>,
+    pub(crate) probe_status: Option<(bool, String)>,
     kind: ProviderKind,
     name: String,
     url: String,
@@ -1046,127 +1062,39 @@ fn providers(ui: &mut Ui<'_>, a: &mut PopperApp) {
         }
     });
     let mut f = std::mem::take(&mut a.settings_ui.provider);
-    ui.dialog("add-provider")
-        .title("添加 AI 服务商")
-        .children(|ui| {
-            ui.column().w(400).gap(10).children(|ui| {
-                provider_form(ui, a, &mut f);
-                provider_status(ui, a);
-            });
-        });
-    let height = (ui.window_size().1 - 148.).clamp(180., 480.);
-    ui.dialog("provider-config")
-        .title("配置 AI 服务商")
-        .children(|ui| {
-            let Some(p) = a
-                .public_settings
-                .providers
-                .iter()
-                .find(|p| Some(&p.id) == f.id.as_ref())
-                .cloned()
-            else {
-                ui.close_dialog("provider-config");
-                return;
-            };
-            ui.scroll().w(500).h(height).children(|ui| {
-                ui.column().w_fill().gap(12).px(8).children(|ui| {
-                    provider_form(ui, a, &mut f);
-                    ui.separator();
-                    provider_details(ui, a, &p);
-                });
-            });
-            ui.column().w(500).gap(8).children(|ui| {
-                provider_status(ui, a);
-                provider_footer(ui, a, &p.id);
-            });
-        });
-    if !ui.is_dialog_open("provider-config") {
-        a.settings_ui.key = None;
-        a.settings_ui.confirm = None;
+    ui.dialog("add-provider").children(|ui| {
+        ui.column()
+            .w_fill()
+            .gap(14)
+            .children(|ui| add_provider(ui, a, &mut f));
+    });
+    if ui.dialog_dismissed("add-provider") || !ui.is_dialog_open("add-provider") {
+        f = ProviderForm::default();
     }
     a.settings_ui.provider = f;
-}
-fn provider_status(ui: &mut Ui<'_>, a: &PopperApp) {
-    if !a.settings_ui.status.is_empty() {
-        ui.text(&a.settings_ui.status)
-            .w_fill()
-            .text_sm()
-            .muted()
-            .line_clamp(2);
+    if let Some(id) = a.settings_ui.confirm.clone() {
+        let name = a
+            .public_settings
+            .providers
+            .iter()
+            .find(|p| p.id == id)
+            .map(|p| &p.name)
+            .unwrap_or(&id);
+        if ui
+            .alert_dialog("delete-provider", format!("删除服务商「{name}」？"))
+            .description("将同时移除本地保存的 API Key 与模型配置，此操作不可撤销。")
+            .confirm("删除")
+            .danger()
+            .confirmed()
+        {
+            a.accept_settings(ui, a.settings.delete_provider(&id));
+            a.settings_ui.confirm = None;
+        } else if ui.dialog_dismissed("delete-provider") || !ui.is_dialog_open("delete-provider") {
+            a.settings_ui.confirm = None;
+        }
     }
 }
-fn provider_form(ui: &mut Ui<'_>, a: &mut PopperApp, f: &mut ProviderForm) {
-    if f.id.is_none() {
-        ui.select(
-            &mut f.kind,
-            &[
-                (ProviderKind::Openai, "OpenAI 兼容"),
-                (ProviderKind::Dsh, "DSH"),
-            ],
-        );
-    } else {
-        theme::pill(
-            ui,
-            if f.kind == ProviderKind::Dsh {
-                "DSH"
-            } else {
-                "OpenAI"
-            },
-            Accent,
-        );
-    }
-    ui.text("服务商名称").font_medium();
-    ui.text_input(&mut f.name)
-        .placeholder("服务商名称")
-        .w_fill();
-    ui.text("Base URL").font_medium();
-    ui.text_input(&mut f.url).placeholder("Base URL").w_fill();
-    if f.kind == ProviderKind::Dsh {
-        ui.text("DSH 工作区").font_medium();
-        ui.text_input(&mut f.workspace)
-            .placeholder("工作区（可选，例如 /workspace）")
-            .w_fill();
-    }
-    let workspace = (f.kind == ProviderKind::Dsh && !f.workspace.trim().is_empty())
-        .then(|| f.workspace.clone());
 
-    ui.row().w_fill().gap(8).children(|ui| {
-        ui.spacer();
-        if f.id.is_none() && ui.button("取消").clicked() {
-            ui.close_dialog("add-provider");
-        }
-        if ui.button("保存服务商").primary().clicked() {
-            let ok = if let Some(id) = &f.id {
-                let mut list = a.settings.get_settings().providers;
-                if let Some(p) = list.iter_mut().find(|p| &p.id == id) {
-                    p.name = f.name.clone();
-                    p.base_url = f.url.clone();
-                    p.dsh_workspace = workspace;
-                }
-                a.apply_settings_update(
-                    ui,
-                    SettingsUpdate {
-                        providers: Some(list),
-                        ..Default::default()
-                    },
-                )
-            } else {
-                a.accept_settings(
-                    ui,
-                    a.settings.create_provider(CreateProviderInput {
-                        name: f.name.clone(),
-                        base_url: f.url.clone(),
-                        kind: f.kind,
-                        dsh_workspace: workspace,
-                    }),
-                )
-            };
-            if ok && f.id.is_none() {
-                ui.close_dialog("add-provider");
-            }
-        }
-    });
-}
 fn provider_card(ui: &mut Ui<'_>, a: &mut PopperApp, p: &PublicProviderConfig) {
     let id = &p.id;
     let strong = ui.theme().border_strong;
@@ -1244,256 +1172,34 @@ fn provider_card(ui: &mut Ui<'_>, a: &mut PopperApp, p: &PublicProviderConfig) {
                 .ghost()
                 .clicked();
             let delete = danger_link(ui, "", IconName::Trash);
-            if edit || delete {
+            if edit {
+                let (api_key, original_api_key, probe_status) = match a.settings.get_api_key(id) {
+                    Ok(k) => {
+                        let key = k.unwrap_or_default();
+                        (key.clone(), Some(key), None)
+                    }
+                    Err(e) => (String::new(), None, Some((false, e.to_string()))),
+                };
                 a.settings_ui.provider = ProviderForm {
                     id: Some(id.clone()),
                     kind: p.kind,
                     name: p.name.clone(),
                     url: p.base_url.clone(),
                     workspace: p.dsh_workspace.clone().unwrap_or_default(),
+                    models: p.models.iter().cloned().map(|m| (m, true)).collect(),
+                    api_key,
+                    original_api_key,
+                    probe_status,
+                    ..Default::default()
                 };
 
                 a.settings_ui.status.clear();
-                a.settings_ui.confirm = delete.then(|| id.clone());
-                ui.open_dialog("provider-config");
+                ui.open_dialog("add-provider");
+            } else if delete {
+                a.settings_ui.confirm = Some(id.clone());
+                ui.open_dialog("delete-provider");
             }
         });
-}
-fn provider_footer(ui: &mut Ui<'_>, a: &mut PopperApp, id: &str) {
-    if a.settings_ui.confirm.as_deref() == Some(id) {
-        let deleted = ui.row().gap(8).children(|ui| {
-            if ui.button("取消").clicked() {
-                a.settings_ui.confirm = None;
-            }
-            ui.button("确认删除服务商及其密钥")
-                .icon(IconName::Trash)
-                .danger()
-                .clicked()
-                && a.accept_settings(ui, a.settings.delete_provider(id))
-        });
-        if deleted {
-            a.settings_ui.confirm = None;
-            a.settings_ui.key = None;
-            a.settings_ui.models.remove(id);
-
-            ui.close_dialog("provider-config");
-        }
-    } else {
-        ui.row().w_fill().gap(8).children(|ui| {
-            if danger_link(ui, "删除服务商", IconName::Trash) {
-                a.settings_ui.confirm = Some(id.to_owned());
-            }
-            ui.spacer();
-            if ui.button("完成").clicked() {
-                ui.close_dialog("provider-config");
-            }
-        });
-    }
-}
-fn provider_details(ui: &mut Ui<'_>, a: &mut PopperApp, p: &PublicProviderConfig) {
-    let id = &p.id;
-    provider_tasks(ui, a, p);
-    if a.settings_ui
-        .key
-        .as_ref()
-        .is_some_and(|(owner, _)| owner == id)
-    {
-        let (save, clear) = ui.row().w_fill().gap(6).children(|ui| {
-            if let Some((_, key)) = &mut a.settings_ui.key {
-                ui.text_input(key).placeholder("API Key").w_fill();
-            }
-            (
-                ui.button("保存密钥")
-                    .icon(IconName::Key)
-                    .primary()
-                    .clicked(),
-                ui.button("清除密钥").icon(IconName::Trash).clicked(),
-            )
-        });
-        if let Some((_, key)) = &a.settings_ui.key
-            && (save || clear)
-        {
-            let res = if clear {
-                a.settings.clear_provider_api_key(id)
-            } else {
-                a.settings.set_provider_api_key(id, key.trim())
-            };
-            if a.accept_settings(ui, res) {
-                a.settings_ui.key = None;
-            }
-        }
-    }
-    ui.separator();
-    ui.text("可用模型").font_semibold();
-    let mut models = p.models.clone();
-    if models.is_empty() {
-        ui.text("尚未同步模型，可点击「同步模型」或手动添加")
-            .muted()
-            .text_sm();
-    } else {
-        chips(ui, &mut models, |m| &m.name);
-    }
-    let input = a.settings_ui.models.entry(id.clone()).or_default();
-    let inset = theme::palette(ui).inset_bg;
-    let add = ui
-        .row()
-        .bg(inset)
-        .rounded_md()
-        .p(6)
-        .w_fill()
-        .gap(8)
-        .children(|ui| {
-            ui.text_input(input)
-                .small()
-                .placeholder("手动添加模型 ID")
-                .w_fill();
-            ui.button("添加")
-                .icon(IconName::Plus)
-                .primary()
-                .small()
-                .disabled(input.trim().is_empty())
-                .clicked()
-        });
-    if add {
-        models.push(ProviderModel {
-            id: input.trim().into(),
-            name: input.trim().into(),
-            thinking_levels: vec![],
-            thinking_capability: None,
-        });
-    }
-    if models != p.models
-        && a.accept_settings(
-            ui,
-            a.settings.update_provider(
-                id,
-                UpdateProviderInput {
-                    models: Some(models),
-                    ..Default::default()
-                },
-            ),
-        )
-        && add
-    {
-        a.settings_ui.models.remove(id);
-    }
-}
-fn provider_tasks(ui: &mut Ui<'_>, a: &mut PopperApp, p: &PublicProviderConfig) {
-    ui.row().gap(8).children(|ui| {
-        let id = p.id.clone();
-
-        let open = a
-            .settings_ui
-            .key
-            .as_ref()
-            .is_some_and(|(owner, _)| owner == &id);
-        if ui
-            .button(if open {
-                "收起密钥"
-            } else {
-                "查看 API Key"
-            })
-            .icon(IconName::Key)
-            .clicked()
-        {
-            a.settings_ui.key = None;
-            if !open {
-                match a.settings.get_api_key(&id) {
-                    Ok(k) => a.settings_ui.key = Some((id.clone(), k.unwrap_or_default())),
-                    Err(e) => a.settings_ui.status = e.to_string(),
-                }
-            }
-        }
-        let testing = a.settings_ui.tests.contains_key(&id);
-        let syncing = a.settings_ui.syncing.contains(&id);
-        let test = ui
-            .button(if testing {
-                "测试中…"
-            } else {
-                "测试连接"
-            })
-            .icon(IconName::Wifi)
-            .disabled(testing || syncing)
-            .clicked();
-        let sync = ui
-            .button(if syncing {
-                "同步中…"
-            } else {
-                "同步模型"
-            })
-            .icon(IconName::Refresh)
-            .disabled(testing || syncing)
-            .clicked();
-        if test || sync {
-            if test {
-                a.settings_ui.tests.insert(id.clone(), Instant::now());
-            } else {
-                a.settings_ui.syncing.insert(id.clone());
-            }
-            a.settings_ui.status = format!("{} · 请求中…", p.name);
-            let service = a.actions.clone();
-            let sink = a.sink.clone();
-            a.sink.spawn(async move {
-                sink.send(if test {
-                    UiEvent::ProviderTested {
-                        result: service.test_provider_connection(&id).await,
-                        provider_id: id,
-                    }
-                } else {
-                    UiEvent::ProviderModelsSynced {
-                        result: service.sync_provider_models(&id).await,
-                        provider_id: id,
-                    }
-                });
-            });
-        }
-    });
-    if p.kind != ProviderKind::Dsh {
-        return;
-    }
-
-    for session in &a.result_sessions {
-        let session_id = session.session_id.clone();
-        let Some((provider_id, model)) = a.actions.session_route(&session_id) else {
-            continue;
-        };
-        if provider_id != p.id {
-            continue;
-        }
-        let Some(snapshot) = a.actions.get_snapshot(&session_id) else {
-            continue;
-        };
-
-        let (load, save) = ui.row().w_fill().gap(6).children(|ui| {
-            ui.text(format!("DSH · {model} · {session_id}"))
-                .w_fill()
-                .truncate();
-            let load = ui.button("加载会话").clicked();
-            let save = ui.button("保存会话").clicked();
-            (load, save)
-        });
-        if load || save {
-            let service = a.actions.clone();
-            let sink = a.sink.clone();
-            a.sink.spawn(async move {
-                let state = if save {
-                    service
-                        .save_dsh_session(&session_id, &snapshot.request_id)
-                        .await
-                } else {
-                    service
-                        .dsh_session_state(&session_id, &snapshot.request_id)
-                        .await
-                        .and_then(|v| v.ok_or_else(|| "尚无 DSH 会话".to_string()))
-                };
-                sink.send(UiEvent::DshSessionLoaded {
-                    session_id,
-                    provider_id,
-                    state,
-                });
-            });
-        }
-    }
 }
 
 fn actions(ui: &mut Ui<'_>, a: &mut PopperApp) {
@@ -1514,7 +1220,7 @@ fn actions(ui: &mut Ui<'_>, a: &mut PopperApp) {
     let p = theme::palette(ui);
     card(ui, |ui| {
         ui.row().w_fill().px(16).py(10).gap(8).children(|ui| {
-            ui.text("全局弹窗").font_semibold();
+            ui.text("快捷提问").font_semibold();
             ui.spacer();
             ui.text(if a.actions_enabled {
                 "功能已启用"
@@ -1548,10 +1254,9 @@ fn actions(ui: &mut Ui<'_>, a: &mut PopperApp) {
                         );
                     }
                 });
-                ui.column().w_fill().gap(6).children(|ui| {
-                    ui.text("快捷提问快捷键").font_semibold();
+                ui.column().w_fill().gap(8).children(|ui| {
+                    ui.text("快捷键").font_semibold();
                     shortcut(ui, a);
-                    ui.text("全局唤起快捷提问窗口").text_sm().muted();
                 });
             });
     });
@@ -1732,6 +1437,7 @@ fn action_list(ui: &mut Ui<'_>, a: &mut PopperApp, mut choices: Vec<(DefaultAiMo
                                         .clicked()
                                     {
                                         a.settings_ui.action = Some(item.clone());
+                                        a.settings_ui.status.clear();
                                         ui.open_dialog("action-editor");
                                     }
                                     if item.kind == ActionKind::Custom
@@ -1767,6 +1473,7 @@ fn action_list(ui: &mut Ui<'_>, a: &mut PopperApp, mut choices: Vec<(DefaultAiMo
                     ui.text("添加自定义动作");
                 });
             if add_custom.clicked() || add {
+                a.settings_ui.status.clear();
                 ui.open_dialog("action-editor");
                 a.settings_ui.action = Some(ActionDefinition {
                     id: format!("custom-{}", uuid::Uuid::new_v4()),
@@ -1782,7 +1489,8 @@ fn action_list(ui: &mut Ui<'_>, a: &mut PopperApp, mut choices: Vec<(DefaultAiMo
                     prompt: Some(TEXT_PLACEHOLDER.into()),
                     provider_id: None,
                     model_id: None,
-                    thinking_mode: ThinkingMode::Off,
+                    thinking_mode: ThinkingMode::Auto,
+                    output_mode: ActionOutputMode::Popup,
                 });
             }
             if let Some(id) = remove {
@@ -1800,17 +1508,30 @@ fn action_list(ui: &mut Ui<'_>, a: &mut PopperApp, mut choices: Vec<(DefaultAiMo
         a.settings_ui.action = None;
     }
     if let Some(mut draft) = a.settings_ui.action.take() {
-        choices[0].1 = "使用默认模型".into();
-        ui.dialog("action-editor").title("编辑动作").children(|ui| {
-            ui.column().w(440).gap(10).children(|ui| {
+        choices[0].1 = "跟随默认模型".into();
+        ui.dialog("action-editor").children(|ui| {
+            ui.column().w_fill().gap(14).children(|ui| {
                 action_form(ui, &mut draft, &choices);
-                let save = ui.row().w_fill().gap(8).children(|ui| {
-                    ui.spacer();
-                    if ui.button("取消").clicked() {
-                        ui.close_dialog("action-editor");
-                    }
-                    ui.button("保存动作").primary().clicked()
-                });
+                if !a.settings_ui.status.is_empty() {
+                    let danger = ui.theme().danger;
+                    ui.text(a.settings_ui.status.chars().take(60).collect::<String>())
+                        .text_sm()
+                        .text_color(danger)
+                        .w_fill();
+                }
+                let save = ui
+                    .row()
+                    .w_fill()
+                    .pt(4)
+                    .gap(10)
+                    .items_center()
+                    .children(|ui| {
+                        ui.spacer();
+                        if ui.button("取消").ghost().clicked() {
+                            ui.close_dialog("action-editor");
+                        }
+                        capsule_button(ui, "保存", true)
+                    });
                 if save {
                     if let Some(prompt) = &mut draft.prompt {
                         for (alias, canonical) in [
@@ -1856,66 +1577,597 @@ fn action_list(ui: &mut Ui<'_>, a: &mut PopperApp, mut choices: Vec<(DefaultAiMo
         }
     }
 }
-fn action_form(ui: &mut Ui<'_>, item: &mut ActionDefinition, choices: &[(DefaultAiModel, String)]) {
-    ui.text("动作名称").font_medium();
-    ui.text_input(&mut item.name)
-        .placeholder("动作名称")
-        .w_fill();
-    ui.flow().w_fill().gap(6).children(|ui| {
-        for icon in [
-            "sparkles",
-            "globe",
-            "book-open",
-            "file-text",
-            "wand-2",
-            "message-circle",
-            "search",
-            "code",
-            "terminal",
-            "lightbulb",
-            "pen-line",
-        ] {
-            if ui
-                .button("")
-                .icon(super::icons::action(icon))
-                .disabled(item.icon == icon)
-                .clicked()
-            {
-                item.icon = icon.into();
+fn outlined_field(ui: &mut Ui<'_>, label: &str, field: impl FnOnce(&mut Ui<'_>)) {
+    ui.stack().w_fill().pt(9).children(|ui| {
+        field(ui);
+        ui.row().w_fill().offset(10, -10).children(|ui| {
+            ui.canvas(cpui::Sizing::FILL, 16)
+                .pointer_events_none()
+                .paint(|p| {
+                    let font = cpui::Font::ui(12.);
+                    let width = p.measure(font, label);
+                    p.rect(cpui::Rect::new(0., 0., width + 8., 16.), p.theme().surface);
+                    p.text(font, (4., 1.), label, p.theme().muted_foreground);
+                });
+        });
+    });
+}
+fn segments<T: Copy + Eq>(ui: &mut Ui<'_>, selected: T, options: [(T, &str); 3]) -> Option<T> {
+    let p = theme::palette(ui);
+    let mut change = None;
+    let active_bg = if ui.theme().is_dark() {
+        cpui::Color::hex(0x4a90ff).alpha(0.22)
+    } else {
+        cpui::Color::hex(0xe3effe)
+    };
+    ui.row()
+        .w_fill()
+        .bg_surface()
+        .bordered()
+        .rounded(8)
+        .gap(0)
+        .children(|ui| {
+            for (index, (mode, label)) in options.into_iter().enumerate() {
+                if index != 0 {
+                    ui.vertical_separator();
+                }
+                let active = selected == mode;
+                let row = ui.row().w_fill().items_center().py(7).gap(4).rounded(7);
+                let row = if active {
+                    row.bg(active_bg)
+                } else {
+                    row.hover(|s| s.bg(p.hover_bg))
+                };
+                if row
+                    .children_with_response(|ui| {
+                        ui.spacer();
+                        if active {
+                            ui.icon(IconName::Check).size(14);
+                        }
+                        ui.text(label).font_medium();
+                        ui.spacer();
+                    })
+                    .1
+                    .clicked()
+                {
+                    change = Some(mode);
+                }
             }
-        }
+        });
+    change
+}
+fn action_form(ui: &mut Ui<'_>, item: &mut ActionDefinition, choices: &[(DefaultAiModel, String)]) {
+    let p = theme::palette(ui);
+    let active_bg = if ui.theme().is_dark() {
+        cpui::Color::hex(0x4a90ff).alpha(0.22)
+    } else {
+        cpui::Color::hex(0xe3effe)
+    };
+    let t = ui.theme();
+    ui.row().w_fill().gap(12).items_end().children(|ui| {
+        let (_, trigger) = ui
+            .row()
+            .h(t.control_height)
+            .px(12)
+            .gap(6)
+            .items_center()
+            .bg_surface()
+            .bordered()
+            .rounded(t.radius)
+            .hover(|s| s.bg(p.hover_bg))
+            .children_with_response(|ui| {
+                ui.icon(super::icons::action(&item.icon)).size(16);
+                ui.text("图标").font_medium();
+                ui.icon(IconName::ChevronDown)
+                    .size(14)
+                    .text_color(t.muted_foreground);
+            });
+        ui.popover(&trigger).w(220).children(|ui| {
+            ui.flow().w_fill().gap(6).children(|ui| {
+                for icon in [
+                    "sparkles",
+                    "globe",
+                    "book-open",
+                    "file-text",
+                    "wand-2",
+                    "message-circle",
+                    "search",
+                    "code",
+                    "terminal",
+                    "lightbulb",
+                    "pen-line",
+                ] {
+                    let tile = ui.row().p(8).rounded(6);
+                    let tile = if item.icon == icon {
+                        tile.bg(active_bg)
+                    } else {
+                        tile.hover(|s| s.bg(p.hover_bg))
+                    };
+                    if tile
+                        .children_with_response(|ui| {
+                            ui.icon(super::icons::action(icon)).size(16);
+                        })
+                        .1
+                        .clicked()
+                    {
+                        item.icon = icon.into();
+                        ui.close_popover();
+                    }
+                }
+            });
+        });
+        outlined_field(ui, "动作名称", |ui| {
+            ui.text_input(&mut item.name)
+                .placeholder("例如：总结提炼")
+                .w_fill();
+        });
     });
     if item.kind == ActionKind::Ask {
-        ui.text("提问固定使用默认模型，思考模式关闭");
+        ui.text("提问固定使用默认模型，思考模式关闭").muted();
     } else {
-        ui.text("模型覆盖").font_medium();
-        let mut model = DefaultAiModel {
-            provider_id: item.provider_id.clone().unwrap_or_default(),
-            model_id: item.model_id.clone().unwrap_or_default(),
-        };
-        if ui.select(&mut model, choices).w_fill().changed() {
-            item.provider_id = (!model.provider_id.is_empty()).then_some(model.provider_id);
-            item.model_id = (!model.model_id.is_empty()).then_some(model.model_id);
-        }
+        outlined_field(ui, "使用模型", |ui| {
+            let mut model = DefaultAiModel {
+                provider_id: item.provider_id.clone().unwrap_or_default(),
+                model_id: item.model_id.clone().unwrap_or_default(),
+            };
+            if ui.select(&mut model, choices).w_fill().changed() {
+                item.provider_id = (!model.provider_id.is_empty()).then_some(model.provider_id);
+                item.model_id = (!model.model_id.is_empty()).then_some(model.model_id);
+            }
+        });
         use ThinkingMode::*;
-        ui.row().gap(6).children(|ui| {
-            ui.text("思考模式");
-            ui.select(
-                &mut item.thinking_mode,
-                &[
-                    (Off, "关闭"),
-                    (Minimal, "最少"),
-                    (Low, "低"),
-                    (Medium, "中"),
-                    (High, "高"),
-                    (Xhigh, "极高"),
-                ],
-            );
+        let selected = match item.thinking_mode {
+            Off => Off,
+            Auto => Auto,
+            _ => High,
+        };
+        outlined_field(ui, "思考模式", |ui| {
+            if let Some(mode) = segments(
+                ui,
+                selected,
+                [(Off, "关闭"), (Auto, "自动"), (High, "深度思考")],
+            ) {
+                item.thinking_mode = mode;
+            }
         });
     }
-    ui.text("提示词必须包含 {text}，可用 {target_language} 和 {output_language}，保存时转为核心模板格式")
-        .muted().text_sm().w_fill();
-    ui.text_input(item.prompt.get_or_insert_with(String::new))
-        .multiline(4)
-        .w_fill();
+    ui.column().w_fill().gap(6).children(|ui| {
+        let prompt = item.prompt.get_or_insert_with(String::new);
+        outlined_field(ui, "提示词模板 (Prompt)", |ui| {
+            ui.text_input(prompt)
+                .multiline(6)
+                .placeholder("请输入提示词模板…")
+                .w_fill();
+        });
+        ui.row().w_fill().gap(8).items_center().children(|ui| {
+            ui.text("插入变量:").text_sm().muted();
+            for variable in [
+                TEXT_PLACEHOLDER,
+                OUTPUT_LANGUAGE_PLACEHOLDER,
+                TARGET_LANGUAGE_PLACEHOLDER,
+            ] {
+                if variable == TARGET_LANGUAGE_PLACEHOLDER && item.kind != ActionKind::Translate {
+                    continue;
+                }
+                if ui
+                    .row()
+                    .rounded_full()
+                    .px(10)
+                    .py(4)
+                    .bg_surface()
+                    .bordered()
+                    .hover(|s| s.bg(p.hover_bg))
+                    .children_with_response(|ui| {
+                        ui.text(variable).text_sm();
+                    })
+                    .1
+                    .clicked()
+                {
+                    prompt.push_str(variable);
+                }
+            }
+        });
+    });
+    use ActionOutputMode::*;
+    if item.kind != ActionKind::Ask {
+        ui.column().w_fill().gap(6).children(|ui| {
+            ui.text("输出方式").font_semibold();
+            if let Some(mode) = segments(
+                ui,
+                item.output_mode,
+                [(Popup, "浮窗显示"), (Replace, "直接替换"), (Copy, "仅复制")],
+            ) {
+                item.output_mode = mode;
+            }
+        });
+    }
+}
+
+impl ProviderForm {
+    fn workspace(&self) -> Option<String> {
+        (self.kind == ProviderKind::Dsh && !self.workspace.trim().is_empty())
+            .then(|| self.workspace.trim().into())
+    }
+    fn probe(&mut self, a: &mut PopperApp, sync: bool) {
+        let started = Instant::now();
+        if sync {
+            self.syncing = Some(started);
+        } else {
+            self.testing = Some(started);
+        }
+        self.probe_status = None;
+        a.settings_ui.status.clear();
+        let provider = ProviderConfig {
+            id: "draft".into(),
+            name: self.name.clone(),
+            kind: self.kind,
+            base_url: self.url.trim().into(),
+            dsh_workspace: self.workspace(),
+            enabled: true,
+            models: vec![],
+        };
+        let key = self.api_key.trim().to_owned();
+        let service = a.actions.clone();
+        let sink = a.sink.clone();
+        a.sink.spawn(async move {
+            let result = service.probe_provider_draft(provider, key, !sync).await;
+            sink.send(UiEvent::DraftProviderProbed {
+                sync,
+                started,
+                result,
+            });
+        });
+    }
+    fn save(&self, a: &PopperApp) -> Result<PublicSettings, String> {
+        let models: Vec<_> = self
+            .models
+            .iter()
+            .filter(|(_, active)| *active)
+            .map(|(m, _)| m.clone())
+            .collect();
+        if let Some(id) = &self.id {
+            let workspace = self.workspace();
+            let mut settings = a
+                .settings
+                .update_provider(
+                    id,
+                    UpdateProviderInput {
+                        name: Some(self.name.clone()),
+                        base_url: Some(self.url.clone()),
+                        kind: Some(self.kind),
+                        dsh_workspace: workspace.clone(),
+                        models: Some(models),
+                    },
+                )
+                .map_err(|e| e.to_string())?;
+            // update_provider treats None as an unchanged workspace.
+            if workspace.is_none()
+                && settings
+                    .providers
+                    .iter()
+                    .any(|p| &p.id == id && p.dsh_workspace.is_some())
+            {
+                let mut list = a.settings.get_settings().providers;
+                if let Some(p) = list.iter_mut().find(|p| &p.id == id) {
+                    p.dsh_workspace = None;
+                    settings = a
+                        .settings
+                        .update(SettingsUpdate {
+                            providers: Some(list),
+                            ..Default::default()
+                        })
+                        .map_err(|e| e.to_string())?;
+                }
+            }
+            let next_key = self.api_key.trim();
+            if self.original_api_key.as_deref() != Some(next_key) {
+                if !next_key.is_empty() {
+                    settings = a
+                        .settings
+                        .set_provider_api_key(id, next_key)
+                        .map_err(|e| e.to_string())?;
+                } else if self.original_api_key.is_some() {
+                    settings = a
+                        .settings
+                        .clear_provider_api_key(id)
+                        .map_err(|e| e.to_string())?;
+                }
+            }
+            return Ok(settings);
+        }
+        let mut settings = a
+            .settings
+            .create_provider(CreateProviderInput {
+                name: self.name.clone(),
+                kind: self.kind,
+                base_url: self.url.clone(),
+                dsh_workspace: self.workspace(),
+            })
+            .map_err(|e| e.to_string())?;
+        let id = settings
+            .providers
+            .last()
+            .ok_or("未找到新服务商")?
+            .id
+            .clone();
+        let result = (|| {
+            if !self.api_key.trim().is_empty() {
+                settings = a.settings.set_provider_api_key(&id, self.api_key.trim())?;
+            }
+            if !models.is_empty() {
+                settings = a.settings.update_provider(
+                    &id,
+                    UpdateProviderInput {
+                        models: Some(models),
+                        ..Default::default()
+                    },
+                )?;
+            }
+            Ok::<_, popper_core::settings::SettingsError>(settings)
+        })();
+        result.map_err(|e| match a.settings.delete_provider(&id) {
+            Ok(_) => e.to_string(),
+            Err(cleanup) => format!("{e}，清理失败：{cleanup}"),
+        })
+    }
+}
+fn add_provider(ui: &mut Ui<'_>, a: &mut PopperApp, f: &mut ProviderForm) {
+    let p = theme::palette(ui);
+    let active_bg = if ui.theme().is_dark() {
+        cpui::Color::hex(0x4a90ff).alpha(0.22)
+    } else {
+        cpui::Color::hex(0xe3effe)
+    };
+    ui.column().w_fill().gap(5).children(|ui| {
+        ui.text("接口类型").font_semibold();
+        ui.row()
+            .w_fill()
+            .bg_surface()
+            .bordered()
+            .rounded(8)
+            .gap(0)
+            .children(|ui| {
+                for (kind, label) in [
+                    (ProviderKind::Openai, "OpenAI 兼容"),
+                    (ProviderKind::Dsh, "DSH 网关"),
+                ] {
+                    if kind == ProviderKind::Dsh {
+                        ui.vertical_separator();
+                    }
+                    let active = f.kind == kind;
+                    let row = ui.row().w_fill().items_center().py(7).gap(5).rounded(7);
+                    let row = if active {
+                        row.bg(active_bg)
+                    } else {
+                        row.hover(|s| s.bg(p.hover_bg))
+                    };
+                    if row
+                        .children_with_response(|ui| {
+                            ui.spacer();
+                            if active {
+                                ui.icon(IconName::Check).size(14);
+                            }
+                            ui.text(label).font_medium();
+                            ui.spacer();
+                        })
+                        .1
+                        .clicked()
+                    {
+                        f.kind = kind;
+                    }
+                }
+            });
+    });
+    let dsh = f.kind == ProviderKind::Dsh;
+    for (label, value, hint) in [
+        ("服务商名称", &mut f.name, "例如: Custom OpenAI"),
+        (
+            "API Base URL",
+            &mut f.url,
+            if dsh {
+                "http://127.0.0.1:4096"
+            } else {
+                "https://api.example.com/v1"
+            },
+        ),
+    ]
+    .into_iter()
+    .chain(dsh.then_some(("DSH 工作区（可选）", &mut f.workspace, "例如: /workspace")))
+    {
+        outlined_field(ui, label, |ui| {
+            ui.text_input(value).placeholder(hint).w_fill();
+        });
+    }
+    outlined_field(ui, "API Key", |ui| {
+        ui.text_input(&mut f.api_key)
+            .password()
+            .revealable()
+            .placeholder("请输入 API 密钥")
+            .w_fill();
+    });
+    ui.column().w_fill().gap(5).children(|ui| {
+        ui.text("模型列表").font_semibold();
+        ui.column()
+            .w_fill()
+            .bg_surface()
+            .bordered()
+            .rounded(10)
+            .gap(0)
+            .children(|ui| draft_models(ui, a, f));
+    });
+    ui.row()
+        .w_fill()
+        .pt(4)
+        .gap(10)
+        .items_center()
+        .children(|ui| {
+            use cpui_icon::prelude::*;
+            let plug = ui.icon_bitmap(Lucide::Plug, 16., ui.theme().foreground);
+            let button = ui.button("测试连接");
+            let button = if let Ok(icon) = plug {
+                button.icon(&icon)
+            } else {
+                button
+            };
+            if button.ghost().loading(f.testing.is_some()).clicked() {
+                f.probe(a, false);
+            }
+            let (ok, text) = f
+                .probe_status
+                .as_ref()
+                .filter(|(_, text)| !text.is_empty())
+                .map_or((false, a.settings_ui.status.as_str()), |(ok, text)| {
+                    (*ok, text.as_str())
+                });
+            if text.is_empty() {
+                ui.spacer();
+            } else {
+                let color = if ok {
+                    ui.theme().success
+                } else {
+                    ui.theme().danger
+                };
+                ui.text(text)
+                    .text_sm()
+                    .text_color(color)
+                    .w_fill()
+                    .truncate()
+                    .tooltip(text);
+            }
+            if ui.button("取消").ghost().clicked() {
+                ui.close_dialog("add-provider");
+            }
+            if capsule_button(ui, "保存", true) {
+                f.probe_status = None;
+                if a.accept_settings(ui, f.save(a)) {
+                    ui.close_dialog("add-provider");
+                }
+            }
+        });
+}
+
+fn draft_models(ui: &mut Ui<'_>, a: &mut PopperApp, f: &mut ProviderForm) {
+    ui.row()
+        .w_fill()
+        .px(10)
+        .py(6)
+        .gap(6)
+        .items_center()
+        .children(|ui| {
+            let input = ui
+                .text_input(&mut f.model_input)
+                .unframed()
+                .placeholder("搜索或手动添加模型 ID")
+                .w_fill()
+                .response();
+            let enter = input.focused() && ui.input().preedit.is_empty() && input.submitted();
+            let id = f.model_input.trim();
+            if !id.is_empty() {
+                let existing = f.models.iter_mut().find(|(m, _)| m.id == id);
+                if enter
+                    || (existing.is_none()
+                        && ui
+                            .button("")
+                            .icon(IconName::Plus)
+                            .icon_only()
+                            .ghost()
+                            .small()
+                            .clicked())
+                {
+                    if let Some((_, active)) = existing {
+                        *active = true;
+                    } else {
+                        f.models.push((
+                            ProviderModel {
+                                id: id.into(),
+                                name: id.into(),
+                                thinking_levels: vec![],
+                                thinking_capability: None,
+                            },
+                            true,
+                        ));
+                    }
+                    f.model_input.clear();
+                }
+            }
+            if ui.with_theme(
+                cpui::Theme {
+                    radius: 18.,
+                    ..ui.theme()
+                },
+                |ui| {
+                    ui.button("同步模型")
+                        .icon(IconName::Refresh)
+                        .small()
+                        .loading(f.syncing.is_some())
+                        .clicked()
+                },
+            ) {
+                f.probe(a, true);
+            }
+        });
+    ui.separator();
+    let query = f.model_input.trim().to_lowercase();
+    let p = theme::palette(ui);
+    ui.column().w_fill().p(10).children(|ui| {
+        let count = f.models.len();
+        let chips = |ui: &mut Ui<'_>| {
+            ui.flow()
+                .w_fill()
+                .bg(p.inset_bg)
+                .rounded(8)
+                .p(10)
+                .gap(8)
+                .children(|ui| {
+                    let mut matched = false;
+                    for (m, active) in &mut f.models {
+                        if !m.id.to_lowercase().contains(&query) {
+                            continue;
+                        }
+                        matched = true;
+                        if ui
+                            .row()
+                            .rounded_full()
+                            .px(10)
+                            .py(4)
+                            .gap(5)
+                            .items_center()
+                            .bg_surface()
+                            .bordered()
+                            .children_with_response(|ui| {
+                                if *active {
+                                    ui.icon(IconName::Check).size(13);
+                                    ui.text(&m.id).text_sm();
+                                } else {
+                                    ui.text(&m.id).text_sm().muted();
+                                }
+                            })
+                            .1
+                            .clicked()
+                        {
+                            *active = !*active;
+                        }
+                    }
+                    if f.models.is_empty() {
+                        ui.text("输入模型 ID 按回车添加，或点击「同步模型」获取")
+                            .text_sm()
+                            .muted();
+                    } else if !matched {
+                        ui.text(format!("按 Enter 添加模型「{}」", f.model_input.trim()))
+                            .text_sm()
+                            .muted();
+                    }
+                });
+        };
+        ui.scroll()
+            .w_fill()
+            .h(if count == 0 {
+                46
+            } else if count > 6 && f.kind != ProviderKind::Dsh {
+                136
+            } else {
+                78
+            })
+            .children(chips);
+    });
 }

@@ -105,6 +105,47 @@ fn render(dir: &Path, path: &Path) -> Result<(), Error> {
             view.save(dir, "settings-dark", (1020, 680))?;
         }
     }
+    view.app.settings_ui.section = Actions;
+    view.app.settings_ui.action = view
+        .app
+        .public_settings
+        .actions
+        .iter()
+        .find(|item| item.id == "summary")
+        .cloned();
+    view.draw = |ui, a| {
+        if !ui.is_dialog_open("action-editor") {
+            ui.open_dialog("action-editor");
+        }
+        ui::settings::show(ui, a)
+    };
+    view.save(dir, "settings-action-editor", (1020, 680))?;
+    view.app.settings_ui.close();
+    view.app.settings_ui.section = General;
+    view.app.settings_ui.provider.models = provider(
+        "",
+        ProviderKind::Openai,
+        "",
+        &[
+            "deepseek-chat",
+            "deepseek-reasoner",
+            "deepseek-v3-250324",
+            "gpt-4o-mini",
+        ],
+    )
+    .models
+    .into_iter()
+    .map(|m| (m, true))
+    .collect();
+    view.app.settings_ui.provider.probe_status = Some((true, "连接成功 · 128 ms".into()));
+    view.draw = |ui, a| {
+        if !ui.is_dialog_open("add-provider") {
+            ui.open_dialog("add-provider");
+        }
+        ui::settings::show(ui, a)
+    };
+    view.save(dir, "settings-add-provider", (1020, 680))?;
+    view.app.settings_ui.close();
     let SelectionEvent::Selection(payload) = app::demo_selection() else {
         return Err("missing demo selection".into());
     };
@@ -149,7 +190,11 @@ impl View {
         let mut target = cpui::Offscreen::new(w as f32, h as f32, 2.)?;
         let (light, dark) = theme::themes(&self.app.public_settings);
         let mut ctx = cpui::Context::new(if name.ends_with("-dark") { dark } else { light });
-        for _ in 0..2 {
+        for _ in 0..if matches!(name, "settings-add-provider" | "settings-action-editor") {
+            24
+        } else {
+            2
+        } {
             ctx.frame(&mut target, self);
         }
         let shot = target.snapshot();

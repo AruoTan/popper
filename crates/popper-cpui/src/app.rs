@@ -14,7 +14,10 @@ use popper_core::{
 };
 use popper_core::{
     actions::{ChatRole, ConversationTurn},
-    models::{ActionKind, ExecuteActionRequest, Point, TranslationLanguage},
+    models::{
+        ActionKind, ActionOutputMode, ActionSnapshotStatus, ExecuteActionRequest, Point,
+        TranslationLanguage,
+    },
     selection::SelectionPayload,
 };
 use std::{
@@ -43,7 +46,13 @@ pub struct RuntimeDiagnostics {
     pub selection: Option<String>,
     pub trusted: bool,
 }
+struct HeadlessActionSession {
+    session_id: String,
+    window_label: String,
+    output_mode: ActionOutputMode,
+}
 pub struct PopperApp {
+    headless_sessions: Vec<HeadlessActionSession>,
     pub settings: Arc<SettingsRepository>,
     pub(crate) actions: ActionService,
     pub(crate) sink: CpuiActionSink,
@@ -107,6 +116,7 @@ impl PopperApp {
             },
             actions_enabled: true,
             toolbar: ToolbarState::default(),
+            headless_sessions: Vec::new(),
             result_sessions: VecDeque::new(),
             pending_close: vec![],
             settings_ui: Default::default(),
@@ -283,6 +293,49 @@ impl PopperApp {
             .map(|a| a.id.clone())
             .unwrap_or_else(|| "ask-ai".into())
     }
+    fn output_error(&mut self, error: String) {
+        eprintln!("{error}");
+        self.settings_ui.status = error;
+    }
+    fn sync_headless(&mut self, id: &str, label: &str) {
+        let Some(index) = self
+            .headless_sessions
+            .iter()
+            .position(|s| s.session_id == id && s.window_label == label)
+        else {
+            return;
+        };
+        let snapshot = self.actions.get_snapshot(id);
+        if snapshot
+            .as_ref()
+            .is_some_and(|s| s.status == ActionSnapshotStatus::Running)
+        {
+            return;
+        }
+        let session = self.headless_sessions.swap_remove(index);
+        self.actions.clear_session(id);
+        let Some(s) = snapshot else {
+            return self.output_error("结果会话已失效".into());
+        };
+        match s.status {
+            ActionSnapshotStatus::Error => {
+                self.output_error(s.error_message.unwrap_or_else(|| "动作执行失败".into()))
+            }
+            ActionSnapshotStatus::Completed if !s.content.trim().is_empty() => {
+                let result = match session.output_mode {
+                    ActionOutputMode::Copy => platform::copy_to_clipboard(None, &s.content),
+                    ActionOutputMode::Replace => {
+                        platform::replace_selection_with_text(&s.content, self.sink.clone())
+                    }
+                    ActionOutputMode::Popup => return,
+                };
+                if let Err(e) = result {
+                    self.output_error(e);
+                }
+            }
+            _ => {}
+        }
+    }
     fn launch(
         &mut self,
         ui: &mut Ui<'_>,
@@ -302,6 +355,13 @@ impl PopperApp {
             cursor,
             target_language,
         };
+        let output_mode = self
+            .public_settings
+            .actions
+            .iter()
+            .find(|a| question.is_none() && a.id == action_id && a.kind != ActionKind::Ask)
+            .map(|a| a.output_mode)
+            .unwrap_or_default();
         let start = || -> Result<_, String> {
             if question.is_some() {
                 self.actions.open_ask(&self.sink, request)
@@ -338,9 +398,21 @@ impl PopperApp {
             }
             Ok(ready)
         };
-        let ready = start().inspect_err(|_| {
+        let ready = start().inspect_err(|e| {
+            if output_mode != ActionOutputMode::Popup {
+                self.output_error(e.clone());
+            }
             self.actions.clear_session(&id);
         })?;
+        if output_mode != ActionOutputMode::Popup {
+            self.headless_sessions.push(HeadlessActionSession {
+                session_id: id.clone(),
+                window_label: window_label.clone(),
+                output_mode,
+            });
+            self.sync_headless(&id, &window_label);
+            return Ok(id);
+        }
         if self.result_sessions.len() >= 12
             && let Some(old) = self.result_sessions.pop_front()
         {
@@ -523,10 +595,12 @@ impl App for PopperApp {
                         self.start_monitor()
                     }
                 }
+                UiEvent::OutputError(error) => self.output_error(error),
                 UiEvent::ActionStream {
                     event,
                     window_label,
                 } => {
+                    self.sync_headless(&event.session_id, &window_label);
                     if let Some(s) = self.result_sessions.iter_mut().find(|s| {
                         s.session_id == event.session_id && s.window_label == window_label
                     }) {
@@ -605,56 +679,35 @@ impl App for PopperApp {
                         }
                     }
                 }
-                UiEvent::ProviderTested {
-                    provider_id,
+                UiEvent::DraftProviderProbed {
+                    sync,
+                    started,
                     result,
                 } => {
-                    let elapsed = self
-                        .settings_ui
-                        .tests
-                        .remove(&provider_id)
-                        .map(|t| t.elapsed().as_millis())
-                        .unwrap_or_default();
-                    self.settings_ui.status = format!(
-                        "{} · {elapsed} ms  {}",
-                        if result.ok {
-                            "连接成功"
-                        } else {
-                            "连接失败"
-                        },
-                        result.message.unwrap_or_default()
-                    );
-                }
-                UiEvent::ProviderModelsSynced {
-                    provider_id,
-                    result,
-                } => {
-                    self.settings_ui.syncing.remove(&provider_id);
-                    self.settings_ui.status = if result.ok {
-                        match self.settings.get_public_settings() {
-                            Ok(next) => {
-                                self.refresh_settings(next, Some(app.waker()));
-                                format!("已同步 {} 个模型", result.models.len())
+                    let f = &mut self.settings_ui.provider;
+                    let slot = if sync { &mut f.syncing } else { &mut f.testing };
+                    if *slot == Some(started) {
+                        *slot = None;
+                        let message = if !result.ok {
+                            let msg = result.message.unwrap_or_else(|| "未知错误".into());
+                            if sync {
+                                format!("同步失败 · {msg}")
+                            } else {
+                                format!("连接失败 · {msg}")
                             }
-                            Err(e) => e.to_string(),
-                        }
-                    } else {
-                        result.message.unwrap_or_else(|| "同步失败".into())
-                    };
-                }
-                UiEvent::DshSessionLoaded {
-                    state,
-                    provider_id,
-                    session_id,
-                } => {
-                    self.settings_ui.status = match state {
-                        Ok(v) => format!(
-                            "DSH · {} · {}",
-                            v.session_id,
-                            if v.saved { "已保存" } else { "未保存" }
-                        ),
-                        Err(e) => format!("{provider_id} / {session_id} · {e}"),
-                    };
+                        } else if sync {
+                            let count = result.models.len();
+                            for model in result.models {
+                                if !f.models.iter().any(|(m, _)| m.id == model.id) {
+                                    f.models.push((model, true));
+                                }
+                            }
+                            format!("已同步 {count} 个模型")
+                        } else {
+                            format!("连接成功 · {} ms", started.elapsed().as_millis())
+                        };
+                        f.probe_status = Some((result.ok, message));
+                    }
                 }
             }
         }

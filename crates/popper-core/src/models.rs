@@ -205,6 +205,7 @@ pub enum ThinkingLevel {
 pub enum ThinkingMode {
     #[default]
     Off,
+    Auto,
     Minimal,
     Low,
     Medium,
@@ -238,7 +239,7 @@ pub struct ThinkingCapability {
 impl ThinkingMode {
     pub fn as_level(self) -> Option<ThinkingLevel> {
         match self {
-            Self::Off => None,
+            Self::Off | Self::Auto => None,
             Self::Minimal => Some(ThinkingLevel::Minimal),
             Self::Low => Some(ThinkingLevel::Low),
             Self::Medium => Some(ThinkingLevel::Medium),
@@ -251,7 +252,7 @@ impl ThinkingMode {
 /// Clamp action thinking mode to the model capability list (or Off).
 pub fn clamp_thinking_mode(mode: ThinkingMode, levels: &[ThinkingLevel]) -> ThinkingMode {
     match mode.as_level() {
-        None => ThinkingMode::Off,
+        None => mode,
         Some(level) if levels.contains(&level) => mode,
         Some(_) => ThinkingMode::Off,
     }
@@ -368,6 +369,19 @@ impl ActionKind {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "lowercase")]
+pub enum ActionOutputMode {
+    #[default]
+    Popup,
+    Replace,
+    Copy,
+}
+
+fn is_output_mode_popup(mode: &ActionOutputMode) -> bool {
+    *mode == ActionOutputMode::Popup
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ActionDefinition {
@@ -386,6 +400,8 @@ pub struct ActionDefinition {
     /// Present on AI actions; omitted when Off.
     #[serde(default, skip_serializing_if = "is_thinking_mode_off")]
     pub thinking_mode: ThinkingMode,
+    #[serde(default, skip_serializing_if = "is_output_mode_popup")]
+    pub output_mode: ActionOutputMode,
 }
 
 impl ActionDefinition {
@@ -790,6 +806,7 @@ impl Default for AppSettings {
             },
             model_id: Some(String::new()),
             thinking_mode: ThinkingMode::Off,
+            output_mode: ActionOutputMode::Popup,
         };
         Self {
             version: SETTINGS_VERSION,
@@ -997,6 +1014,7 @@ impl AppSettings {
                 action.provider_id = Some(String::new());
                 action.model_id = Some(String::new());
                 action.thinking_mode = ThinkingMode::Off;
+                action.output_mode = ActionOutputMode::Popup;
             }
 
             if action.kind.is_ai() {
