@@ -165,7 +165,7 @@ pub fn toolbar_window_options(title: &str) -> cpui::Options {
 pub fn quick_ask_window_options() -> cpui::Options {
     toolbar_window_options("快捷提问")
         .focused(true)
-        .size(560, 224)
+        .size(560, 236)
 }
 pub fn result_window_options(title: &str, pinned: bool, size: (f32, f32)) -> cpui::Options {
     base(title)
@@ -255,13 +255,15 @@ pub fn clear_toolbar_native() {
     native::clear();
 }
 pub use native::{
-    current_cursor_position, point_inside_toolbar, position_toolbar_at_cursor, position_window_at,
-    sync_toolbar_native, window_center,
+    configure_floating_window, current_cursor_position, point_inside_toolbar,
+    position_toolbar_at_cursor, position_window_at, sync_toolbar_native, window_center,
 };
 
 #[cfg(not(windows))]
 mod native {
     use super::*;
+    pub fn configure_floating_window(_ui: &mut cpui::Ui<'_>) {}
+
     static TOOLBAR_LOGICAL_RECT: Mutex<Option<(f32, f32, f32, f32)>> = Mutex::new(None);
     pub fn clear() {
         *TOOLBAR_LOGICAL_RECT.lock() = None;
@@ -340,6 +342,35 @@ mod native {
         Graphics::Gdi::*,
         UI::WindowsAndMessaging::*,
     };
+    pub fn configure_floating_window(ui: &mut cpui::Ui<'_>) {
+        use windows::Win32::Graphics::Dwm::*;
+
+        let Some(id) = handle(ui) else { return };
+        if ui.local("floating-window-dwm", || 0isize) == id {
+            return;
+        }
+
+        let hwnd = HWND(id as _);
+        let policy = DWMNCRP_DISABLED;
+        let corner = DWMWCP_DONOTROUND;
+        unsafe {
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_NCRENDERING_POLICY,
+                (&raw const policy).cast(),
+                size_of::<DWMNCRENDERINGPOLICY>() as u32,
+            );
+            // Windows 10 does not support the corner preference.
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                (&raw const corner).cast(),
+                size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
+            );
+        }
+        ui.local_mut("floating-window-dwm", || 0isize, |v| *v = id);
+    }
+
     static TOOLBAR_HWND: AtomicIsize = AtomicIsize::new(0);
     static STYLE: Mutex<Option<(isize, bool)>> = Mutex::new(None);
     fn handle(ui: &cpui::Ui<'_>) -> Option<isize> {

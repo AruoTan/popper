@@ -794,6 +794,7 @@ impl App for PopperApp {
             {
                 self.toolbar.centered_once = true;
             }
+            platform::configure_floating_window(ui);
             ui::toolbar::show(ui, self);
             platform::sync_toolbar_native(ui, self.toolbar.ask_expanded);
             return;
@@ -802,6 +803,7 @@ impl App for PopperApp {
             if w == window_settings() {
                 ui::settings::show(ui, self)
             } else if w == window_quick_ask() {
+                platform::configure_floating_window(ui);
                 ui::quick_ask::show(ui, self);
             } else if let Some(s) = self
                 .result_sessions
@@ -821,6 +823,7 @@ impl App for PopperApp {
                         Err(e) => eprintln!("保存动作浮窗尺寸失败 {e}"),
                     }
                 }
+                platform::configure_floating_window(ui);
                 if ui::result::show(ui, s, &self.actions, &self.sink, &self.public_settings) {
                     let notice = s.error.as_deref().and_then(ui::toolbar::notice);
                     self.open_settings_with_guidance(ui, Some("providers"), notice);

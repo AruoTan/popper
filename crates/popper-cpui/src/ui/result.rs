@@ -679,14 +679,16 @@ pub fn show(
     sink: &CpuiActionSink,
     settings: &PublicSettings,
 ) -> bool {
-    ui.column().w_fill().h_fill().p(6).children(|ui| {
+    let shadow = ui.theme().shadow;
+    ui.column().w_fill().h_fill().p(10).children(|ui| {
         ui.column()
             .w_fill()
             .h_fill()
             .bg_surface()
             .bordered()
-            .rounded_lg()
-            .shadow_md()
+            .rounded(16)
+            .overflow_hidden()
+            .shadow(8, 1, shadow)
             .gap(0)
             .children(|ui| result_card(ui, s, a, sink, settings))
     })

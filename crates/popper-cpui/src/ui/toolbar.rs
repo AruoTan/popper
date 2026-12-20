@@ -55,12 +55,12 @@ impl ToolbarState {
         } else {
             let scale = (settings.result.font_size as f32 / 14.0).max(1.0);
             if self.ask_expanded {
-                (466, ((108.0 * scale).ceil() as i32).max(108))
+                (470, ((112.0 * scale).ceil() as i32).max(112))
             } else {
                 let button = (40.0 * scale).ceil() as i32;
                 let ascii = (9.0 * scale).ceil() as i32;
                 let wide = (15.0 * scale).ceil() as i32;
-                let width = (128.0 * scale).ceil() as i32
+                let width = (132.0 * scale).ceil() as i32
                     + actions(settings)
                         .iter()
                         .map(|a| {
@@ -71,7 +71,7 @@ impl ToolbarState {
                                     .sum::<i32>()
                         })
                         .sum::<i32>();
-                (width, ((56.0 * scale).ceil() as i32).max(56))
+                (width, ((60.0 * scale).ceil() as i32).max(60))
             }
         };
         if self.error.is_some() {
@@ -142,21 +142,22 @@ pub fn show(ui: &mut Ui<'_>, app: &mut PopperApp) {
     let mut submit = false;
     let mut close = false;
     let mut settings = false;
-    ui.column().w_fill().h_fill().p(8).gap(6).children(|ui| {
+    ui.column().w_fill().h_fill().p(10).gap(6).children(|ui| {
         let expanded = state.ask_expanded;
         let (_, content_resp) = if expanded {
             ui.column()
                 .w(450)
                 .bg_surface()
                 .bordered()
-                .rounded_lg()
-                .shadow_md()
+                .rounded(16)
+                .shadow(8, 1, t.shadow)
                 .gap(0)
+                .p(1)
                 .children_with_response(|ui| {
                     ui.row()
                         .w_fill()
                         .bg(colors.header_bg)
-                        .rounded_md()
+                        .rounded_t(15)
                         .px(12)
                         .py(6)
                         .gap(8)
@@ -230,7 +231,7 @@ pub fn show(ui: &mut Ui<'_>, app: &mut PopperApp) {
                 .bg_surface()
                 .bordered()
                 .rounded_full()
-                .shadow_md()
+                .shadow(8, 1, t.shadow)
                 .children_with_response(|ui| {
                     let (_, ask) = ui
                         .row()
@@ -279,7 +280,7 @@ pub fn show(ui: &mut Ui<'_>, app: &mut PopperApp) {
         let rect = content_resp.rect();
         // Clicking Ask changes the state while this frame still shows the pill.
         if expanded == state.ask_expanded && rect.w > 0. && rect.h > 0. {
-            let need = (rect.w.ceil() as i32 + 16, rect.h.ceil() as i32 + 16);
+            let need = (rect.w.ceil() as i32 + 20, rect.h.ceil() as i32 + 20);
             state.measured_size = Some((expanded, need.0, need.1));
         }
         if let Some(e) = &state.error {

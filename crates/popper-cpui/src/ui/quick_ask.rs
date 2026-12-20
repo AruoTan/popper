@@ -18,7 +18,7 @@ pub struct QuickAskState {
 }
 impl QuickAskState {
     pub(crate) fn height(&self) -> i32 {
-        228 + if self.attachments.is_empty() { 0 } else { 92 }
+        236 + if self.attachments.is_empty() { 0 } else { 92 }
             + if self.error.is_some() { 42 } else { 0 }
     }
     fn cards(&mut self, ui: &mut Ui<'_>) {
@@ -139,14 +139,16 @@ pub fn show(ui: &mut Ui<'_>, app: &mut PopperApp) {
             .iter()
             .any(|s| s.key == KeyCode::Named(Key::Enter) && (s.mods.alt || s.mods.shift))
         && ui.take_key(Key::Enter);
-    ui.column().w_fill().h_fill().p(8).children(|ui| {
+    let shadow = ui.theme().shadow;
+    ui.column().w_fill().h_fill().p(12).children(|ui| {
         ui.column()
             .w_fill()
             .h_fill()
             .bg_surface()
             .bordered()
             .rounded(16)
-            .shadow_lg()
+            .overflow_hidden()
+            .shadow(10, 2, shadow)
             .px(16)
             .py(14)
             .gap(10)
