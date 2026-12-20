@@ -1,7 +1,8 @@
 use crate::{
     bridge::{CpuiActionSink, UiEvent, spawn_selection_loop},
     desktop::{DesktopEvent, DesktopIntegration},
-    platform, theme, ui,
+    platform::{self, WindowPlacement},
+    theme, ui,
 };
 use cpui::{App, AppControl, Ui, Window};
 use popper_core::{
@@ -245,6 +246,18 @@ impl PopperApp {
         self.toolbar = ToolbarState::new(payload);
         self.open(app, window_toolbar())
     }
+    fn action_placement(&self, cursor: Option<&Point>) -> WindowPlacement {
+        let anchor = cursor
+            .map(|p| (p.x as f64, p.y as f64))
+            .or_else(platform::current_cursor_position);
+        if self.public_settings.result.follow_cursor {
+            anchor
+                .map(|(x, y)| WindowPlacement::FollowCursor(x, y))
+                .unwrap_or(WindowPlacement::CenterOnPoint(None))
+        } else {
+            WindowPlacement::CenterOnPoint(anchor)
+        }
+    }
     pub fn launch_action(
         &mut self,
         ui: &mut Ui<'_>,
@@ -253,7 +266,15 @@ impl PopperApp {
         cursor: Option<Point>,
         target_language: Option<TranslationLanguage>,
     ) -> Result<String, String> {
-        self.launch(ui, action_id, text, cursor, target_language, None)
+        self.launch(
+            ui,
+            self.action_placement(cursor.as_ref()),
+            action_id,
+            text,
+            cursor,
+            target_language,
+            None,
+        )
     }
     pub fn launch_ask_with_selection(
         &mut self,
@@ -264,6 +285,7 @@ impl PopperApp {
     ) -> Result<String, String> {
         self.launch(
             ui,
+            self.action_placement(cursor.as_ref()),
             &self.ask_action_id(),
             selection_text,
             cursor,
@@ -276,6 +298,7 @@ impl PopperApp {
         ui: &mut Ui<'_>,
         question: String,
         attachments: Vec<popper_core::quick_ask::Attachment>,
+        origin: Option<(f64, f64)>,
     ) -> Result<String, String> {
         if question.trim().is_empty() && attachments.is_empty() {
             return Err("请输入问题或添加附件".into());
@@ -285,9 +308,16 @@ impl PopperApp {
         }
         self.launch(
             ui,
+            match origin {
+                Some((x, y)) => WindowPlacement::AroundCenter(x, y),
+                None => WindowPlacement::CenterOnPoint(platform::current_cursor_position()),
+            },
             &self.ask_action_id(),
             String::new(),
-            None,
+            origin.map(|(x, y)| Point {
+                x: x.round() as i32,
+                y: y.round() as i32,
+            }),
             None,
             Some((question, attachments)),
         )
@@ -348,6 +378,7 @@ impl PopperApp {
     fn launch(
         &mut self,
         ui: &mut Ui<'_>,
+        placement: WindowPlacement,
         action_id: &str,
         text: String,
         cursor: Option<Point>,
@@ -452,6 +483,7 @@ impl PopperApp {
         let (selected_provider_id, selected_model_id) =
             ready.route.map(|r| (r.provider_id, r.model_id)).unzip();
         let mut state = ResultSessionState {
+            initial_placement: Some(placement),
             last_known_size: size,
             selected_provider_id,
             selected_model_id,
@@ -485,6 +517,7 @@ impl PopperApp {
 impl App for PopperApp {
     fn close_requested(&mut self, window: Window) -> bool {
         if window == window_quick_ask() {
+            self.quick_ask.pending_placement = None;
             self.quick_ask.file_dialog_open = false;
         }
         if window == window_toolbar() {
@@ -531,7 +564,12 @@ impl App for PopperApp {
         for event in events {
             match event {
                 DesktopEvent::Settings => self.open(app, window_settings()),
-                DesktopEvent::Ask => self.open(app, window_quick_ask()),
+                DesktopEvent::Ask => {
+                    self.quick_ask.pending_placement = Some(WindowPlacement::QuickAskOnPoint(
+                        platform::current_cursor_position(),
+                    ));
+                    self.open(app, window_quick_ask())
+                }
                 DesktopEvent::Demo => {
                     self.sink.send(UiEvent::Selection(demo_selection()));
                 }
@@ -746,17 +784,15 @@ impl App for PopperApp {
                 ui.request_close();
                 return;
             }
-            let Some(p) = self.toolbar.selection.as_ref() else {
+            if self.toolbar.selection.is_none() {
                 return;
-            };
-            let m = &p.mouse.current;
-            let (x, y, top) = p
-                .bounds
-                .as_ref()
-                .map(|b| (b.x, b.y + b.height, b.y))
-                .unwrap_or((m.x, m.y, m.y));
-            if x.is_finite() && y.is_finite() && top.is_finite() && (x != 0. || y != 0.) {
-                platform::position_toolbar_at_selection(ui, x, y, top);
+            }
+            if let Some((cx, cy)) = self.toolbar.anchor {
+                platform::position_toolbar_at_cursor(ui, cx, cy);
+            } else if !self.toolbar.centered_once
+                && platform::position_window_at(ui, WindowPlacement::CenterOnPoint(None))
+            {
+                self.toolbar.centered_once = true;
             }
             ui::toolbar::show(ui, self);
             platform::sync_toolbar_native(ui, self.toolbar.ask_expanded);
@@ -772,6 +808,13 @@ impl App for PopperApp {
                 .iter_mut()
                 .find(|s| window_result(&s.session_id) == w)
             {
+                if let Some(placement) = s.initial_placement.take() {
+                    if platform::position_window_at(ui, placement) {
+                        s.last_known_size = ui.window_size();
+                    } else {
+                        s.initial_placement = Some(placement);
+                    }
+                }
                 if let Some(size) = update_result_window(ui, s, &self.public_settings) {
                     match self.settings.update_result_last_size(size) {
                         Ok(next) => self.public_settings.result.last_size = next.result.last_size,
@@ -866,6 +909,7 @@ pub(crate) fn demo_selection() -> SelectionEvent {
         SelectionDirection, SelectionMethod, SelectionMouse, SelectionPayload, SelectionPoint,
         SelectionTrigger, SourceApplication,
     };
+    let (x, y) = platform::current_cursor_position().unwrap_or_default();
     SelectionEvent::Selection(SelectionPayload {
         text: "Popper · 示例选中文本".into(),
         source_app: SourceApplication {
@@ -880,7 +924,7 @@ pub(crate) fn demo_selection() -> SelectionEvent {
         mouse: SelectionMouse {
             start: None,
             end: None,
-            current: SelectionPoint { x: 0., y: 0. },
+            current: SelectionPoint { x, y },
         },
         direction: SelectionDirection::Unknown,
         is_fullscreen: false,

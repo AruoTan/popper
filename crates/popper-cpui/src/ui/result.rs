@@ -63,6 +63,7 @@ pub struct ResultSessionState {
     pub was_focused: bool,
     pub pointer_seen: bool,
     pub pointer_left_at: Option<Instant>,
+    pub initial_placement: Option<platform::WindowPlacement>,
     pub last_known_size: (f32, f32),
     pub resize_pending_at: Option<Instant>,
     pub snapshot: Option<ActionSnapshot>,

@@ -166,7 +166,6 @@ pub fn quick_ask_window_options() -> cpui::Options {
     toolbar_window_options("快捷提问")
         .focused(true)
         .size(560, 224)
-        .centered()
 }
 pub fn result_window_options(title: &str, pinned: bool, size: (f32, f32)) -> cpui::Options {
     base(title)
@@ -176,7 +175,6 @@ pub fn result_window_options(title: &str, pinned: bool, size: (f32, f32)) -> cpu
         .resizable(true)
         .min_size(400, 260)
         .size(size.0, size.1)
-        .centered()
 }
 pub fn settings_window_options() -> cpui::Options {
     base("Popper 设置")
@@ -186,21 +184,69 @@ pub fn settings_window_options() -> cpui::Options {
         .centered()
 }
 
-fn placement(x: f64, y: f64, top: f64, (w, h): (f64, f64), [l, t, r, b]: [f64; 4]) -> (f64, f64) {
-    let below = y + 10.;
-    let vertical = if below + h > b - 8. {
-        top - h - 10.
-    } else {
-        below
-    };
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum WindowPlacement {
+    FollowCursor(f64, f64),
+    AroundCenter(f64, f64),
+    CenterOnPoint(Option<(f64, f64)>),
+    QuickAskOnPoint(Option<(f64, f64)>),
+}
+impl WindowPlacement {
+    fn anchor(self) -> Option<(f64, f64)> {
+        match self {
+            Self::FollowCursor(x, y) | Self::AroundCenter(x, y) => Some((x, y)),
+            Self::CenterOnPoint(p) | Self::QuickAskOnPoint(p) => p.or_else(current_cursor_position),
+        }
+    }
+}
+
+fn clamp_position(
+    (x, y): (f64, f64),
+    (w, h): (f64, f64),
+    [l, t, r, b]: [f64; 4],
+    scale: f64,
+) -> (f64, f64) {
+    let margin = 8. * scale;
     (
-        x.clamp(l + 8., (r - w - 8.).max(l + 8.)),
-        vertical.clamp(t + 8., (b - h - 8.).max(t + 8.)),
+        x.clamp(l + margin, (r - w - margin).max(l + margin)),
+        y.clamp(t + margin, (b - h - margin).max(t + margin)),
     )
 }
 
+fn toolbar_placement(
+    cx: f64,
+    cy: f64,
+    size @ (w, h): (f64, f64),
+    area: [f64; 4],
+    scale: f64,
+) -> (f64, f64) {
+    let offset = 10. * scale;
+    let y = if cy + offset + h > area[3] - 8. * scale {
+        cy - h - offset
+    } else {
+        cy + offset
+    };
+    clamp_position((cx - w / 2., y), size, area, scale)
+}
+
+fn window_placement(
+    placement: WindowPlacement,
+    size @ (w, h): (f64, f64),
+    area @ [l, t, r, b]: [f64; 4],
+    scale: f64,
+) -> (f64, f64) {
+    let center_x = l + (r - l - w) / 2.;
+    let pos = match placement {
+        WindowPlacement::FollowCursor(x, y) => (x - w * 0.20, y - h * 0.20),
+        WindowPlacement::AroundCenter(x, y) => (x - w / 2., y - h / 2.),
+        WindowPlacement::CenterOnPoint(_) => (center_x, t + (b - t - h) / 2.),
+        WindowPlacement::QuickAskOnPoint(_) => (center_x, t + (b - t - h) * 0.34),
+    };
+    clamp_position(pos, size, area, scale)
+}
+
 use parking_lot::Mutex;
-static LAST_POSITION: Mutex<Option<[f64; 5]>> = Mutex::new(None);
+static LAST_POSITION: Mutex<Option<[f64; 4]>> = Mutex::new(None);
 pub fn reset_toolbar_position() {
     *LAST_POSITION.lock() = None;
 }
@@ -208,7 +254,10 @@ pub fn clear_toolbar_native() {
     reset_toolbar_position();
     native::clear();
 }
-pub use native::{point_inside_toolbar, position_toolbar_at_selection, sync_toolbar_native};
+pub use native::{
+    current_cursor_position, point_inside_toolbar, position_toolbar_at_cursor, position_window_at,
+    sync_toolbar_native, window_center,
+};
 
 #[cfg(not(windows))]
 mod native {
@@ -226,32 +275,58 @@ mod native {
             x >= l as f64 && x <= (l + w) as f64 && y >= t as f64 && y <= (t + h) as f64
         })
     }
-    pub fn position_toolbar_at_selection(ui: &mut cpui::Ui<'_>, x: f64, y: f64, top: f64) {
+    pub fn current_cursor_position() -> Option<(f64, f64)> {
+        None
+    }
+    pub fn window_center(ui: &cpui::Ui<'_>) -> Option<(f64, f64)> {
+        let (x, y) = ui.window_position()?;
         let (w, h) = ui.window_size();
-        let key = [x, y, top, w.into(), h.into()];
+        Some(((x + w / 2.) as f64, (y + h / 2.) as f64))
+    }
+    fn work_area(ui: &cpui::Ui<'_>, anchor: Option<(f64, f64)>) -> Option<[f64; 4]> {
+        let monitors = ui.monitors();
+        let m = if let Some((x, y)) = anchor {
+            monitors.iter().min_by(|a, b| {
+                let distance = |m: &cpui::Monitor| {
+                    let r = m.bounds;
+                    let (x, y) = (x as f32, y as f32);
+                    (x - x.clamp(r.x, r.x + r.w)).hypot(y - y.clamp(r.y, r.y + r.h))
+                };
+                distance(a).total_cmp(&distance(b))
+            })
+        } else {
+            monitors
+                .iter()
+                .find(|m| m.primary)
+                .or_else(|| monitors.first())
+        }?;
+        let r = m.work_area;
+        Some([r.x, r.y, r.x + r.w, r.y + r.h].map(f64::from))
+    }
+    pub fn position_toolbar_at_cursor(ui: &mut cpui::Ui<'_>, x: f64, y: f64) {
+        let (w, h) = ui.window_size();
+        let key = [x, y, w.into(), h.into()];
         if *LAST_POSITION.lock() == Some(key) {
             return;
         }
-        let Some(m) = ui.monitors().iter().min_by(|a, b| {
-            let distance = |m: &cpui::Monitor| {
-                let r = m.bounds;
-                let (x, y) = (x as f32, y as f32);
-                (x - x.clamp(r.x, r.x + r.w)).hypot(y - y.clamp(r.y, r.y + r.h))
-            };
-            distance(a).total_cmp(&distance(b))
-        }) else {
+        let Some(area) = work_area(ui, Some((x, y))) else {
             return;
         };
-        let r = m.work_area;
-        let (x, y) = placement(
-            x,
-            y,
-            top,
-            (w.into(), h.into()),
-            [r.x, r.y, r.x + r.w, r.y + r.h].map(f64::from),
-        );
-        ui.set_window_position(x as f32, y as f32);
+        let (px, py) = toolbar_placement(x, y, (w.into(), h.into()), area, 1.);
+        ui.set_window_position(px as f32, py as f32);
         *LAST_POSITION.lock() = Some(key);
+    }
+    pub fn position_window_at(ui: &mut cpui::Ui<'_>, placement: WindowPlacement) -> bool {
+        let (w, h) = ui.window_size();
+        if w <= 0. || h <= 0. {
+            return false;
+        }
+        let Some(area) = work_area(ui, placement.anchor()) else {
+            return false;
+        };
+        let (x, y) = window_placement(placement, (w.into(), h.into()), area, 1.);
+        ui.set_window_position(x as f32, y as f32);
+        true
     }
 }
 
@@ -318,55 +393,110 @@ mod native {
                 && y <= r.bottom as f64 + 2.
         }
     }
-    pub fn position_toolbar_at_selection(ui: &mut cpui::Ui<'_>, x: f64, y: f64, top: f64) {
-        let Some(id) = handle(ui) else { return };
-        let hwnd = HWND(id as _);
+    pub fn current_cursor_position() -> Option<(f64, f64)> {
+        let mut p = POINT::default();
         unsafe {
-            let mut r = RECT::default();
-            if GetWindowRect(hwnd, &mut r).is_err() {
-                return;
-            }
-            let (w, h) = ((r.right - r.left) as f64, (r.bottom - r.top) as f64);
-            let key = [x, y, top, w, h];
-            if *LAST_POSITION.lock() == Some(key) {
-                return;
-            }
-            let monitor = MonitorFromPoint(
+            GetPhysicalCursorPos(&mut p)
+                .or_else(|_| GetCursorPos(&mut p))
+                .ok()?;
+        }
+        Some((p.x.into(), p.y.into()))
+    }
+    fn rect(hwnd: HWND) -> Option<RECT> {
+        let mut r = RECT::default();
+        unsafe {
+            GetWindowRect(hwnd, &mut r).ok()?;
+        }
+        (r.right > r.left && r.bottom > r.top).then_some(r)
+    }
+    pub fn window_center(ui: &cpui::Ui<'_>) -> Option<(f64, f64)> {
+        let r = rect(HWND(handle(ui)? as _))?;
+        Some((
+            (r.left as f64 + r.right as f64) / 2.,
+            (r.top as f64 + r.bottom as f64) / 2.,
+        ))
+    }
+    fn work_area(anchor: Option<(f64, f64)>) -> Option<[f64; 4]> {
+        let (point, flags) = match anchor {
+            Some((x, y)) => (
                 POINT {
                     x: x.round() as i32,
                     y: y.round() as i32,
                 },
                 MONITOR_DEFAULTTONEAREST,
-            );
-            let mut info = MONITORINFO {
-                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-                ..Default::default()
-            };
-            if !GetMonitorInfoW(monitor, &mut info).as_bool() {
-                return;
+            ),
+            None => (POINT::default(), MONITOR_DEFAULTTOPRIMARY),
+        };
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        unsafe {
+            GetMonitorInfoW(MonitorFromPoint(point, flags), &mut info)
+                .as_bool()
+                .then_some(())?;
+        }
+        let a = info.rcWork;
+        Some([a.left, a.top, a.right, a.bottom].map(f64::from))
+    }
+
+    fn move_window(
+        ui: &cpui::Ui<'_>,
+        anchor: Option<(f64, f64)>,
+        toolbar: bool,
+        place: impl Fn((f64, f64), [f64; 4], f64) -> (f64, f64),
+    ) -> Option<()> {
+        let hwnd = HWND(handle(ui)? as _);
+        let mut r = rect(hwnd)?;
+        let size = |r: RECT| ((r.right - r.left) as f64, (r.bottom - r.top) as f64);
+        let key = |r| {
+            anchor.map(|(x, y)| {
+                let (w, h) = size(r);
+                [x, y, w, h]
+            })
+        };
+        if toolbar && *LAST_POSITION.lock() == key(r) {
+            return Some(());
+        }
+        let area = work_area(anchor)?;
+        let logical_height = ui.window_size().1.max(1.) as f64;
+        let flags = SWP_NOSIZE | SWP_NOACTIVATE;
+        let (after, flags) = if toolbar {
+            (Some(HWND_TOPMOST), flags)
+        } else {
+            (None, flags | SWP_NOZORDER)
+        };
+        // Crossing monitors can synchronously resize the window via WM_DPICHANGED.
+        for pass in 0..2 {
+            let dimensions = size(r);
+            let scale = (dimensions.1 / logical_height).clamp(1., 4.);
+            let (x, y) = place(dimensions, area, scale);
+            let (x, y) = (x.round() as i32, y.round() as i32);
+            if pass == 1 && r.left.abs_diff(x) <= 1 && r.top.abs_diff(y) <= 1 {
+                break;
             }
-            let a = info.rcWork;
-            let (x, y) = placement(
-                x,
-                y,
-                top,
-                (w, h),
-                [a.left, a.top, a.right, a.bottom].map(f64::from),
-            );
-            if SetWindowPos(
-                hwnd,
-                Some(HWND_TOPMOST),
-                x.round() as i32,
-                y.round() as i32,
-                0,
-                0,
-                SWP_NOSIZE | SWP_NOACTIVATE,
-            )
-            .is_ok()
-            {
-                *LAST_POSITION.lock() = Some(key);
+            unsafe {
+                SetWindowPos(hwnd, after, x, y, 0, 0, flags).ok()?;
+            }
+            if pass == 0 {
+                r = rect(hwnd)?;
             }
         }
+        if toolbar {
+            *LAST_POSITION.lock() = key(r);
+        }
+        Some(())
+    }
+    pub fn position_toolbar_at_cursor(ui: &mut cpui::Ui<'_>, x: f64, y: f64) {
+        move_window(ui, Some((x, y)), true, |size, area, scale| {
+            toolbar_placement(x, y, size, area, scale)
+        });
+    }
+    pub fn position_window_at(ui: &mut cpui::Ui<'_>, placement: WindowPlacement) -> bool {
+        move_window(ui, placement.anchor(), false, |size, area, scale| {
+            window_placement(placement, size, area, scale)
+        })
+        .is_some()
     }
 }
 

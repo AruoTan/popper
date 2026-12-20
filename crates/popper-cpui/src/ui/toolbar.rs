@@ -9,6 +9,8 @@ use popper_core::{
 
 #[derive(Default)]
 pub struct ToolbarState {
+    pub anchor: Option<(f64, f64)>,
+    pub centered_once: bool,
     pub selection: Option<SelectionPayload>,
     pub ask_expanded: bool,
     pub measured_size: Option<(bool, i32, i32)>,
@@ -34,21 +36,15 @@ fn label(name: &str) -> String {
 }
 impl ToolbarState {
     pub fn new(payload: SelectionPayload) -> Self {
+        let raw = payload.mouse.end.unwrap_or(payload.mouse.current);
+        let anchor = (raw.x.is_finite() && raw.y.is_finite() && (raw.x != 0. || raw.y != 0.))
+            .then_some((raw.x, raw.y))
+            .or_else(platform::current_cursor_position);
         Self {
+            anchor,
             selection: Some(payload),
             ..Self::default()
         }
-    }
-    fn position(&self) -> Option<(f32, f32)> {
-        let p = self.selection.as_ref()?;
-        let m = &p.mouse.current;
-        let (x, y) = p
-            .bounds
-            .as_ref()
-            .map(|b| (b.x, b.y + b.height))
-            .unwrap_or((m.x, m.y));
-        (x.is_finite() && y.is_finite() && (x != 0. || y != 0.))
-            .then_some((x as f32, y as f32 + 10.))
     }
     pub(crate) fn size(&self, settings: &PublicSettings) -> (i32, i32) {
         let (width, height) = if let Some((_, w, h)) = self
@@ -86,12 +82,7 @@ impl ToolbarState {
     }
     pub fn options(&self, settings: &PublicSettings) -> cpui::Options {
         let (w, h) = self.size(settings);
-        let opts = platform::window_options("划词工具栏", true).size(w, h);
-        if let Some((x, y)) = self.position() {
-            opts.position(x, y)
-        } else {
-            opts.centered()
-        }
+        platform::window_options("划词工具栏", true).size(w, h)
     }
 }
 pub(crate) fn notice(e: &str) -> Option<String> {
@@ -147,10 +138,6 @@ pub fn show(ui: &mut Ui<'_>, app: &mut PopperApp) {
     let t = ui.theme();
     let state = &mut app.toolbar;
     let Some(p) = &state.selection else { return };
-    let cursor = Point {
-        x: p.mouse.current.x.round() as i32,
-        y: p.mouse.current.y.round() as i32,
-    };
     let mut action = None;
     let mut submit = false;
     let mut close = false;
@@ -310,13 +297,22 @@ pub fn show(ui: &mut Ui<'_>, app: &mut PopperApp) {
         ui.set_window_size(w, h);
         ui.request_repaint();
     }
+    let anchor = state.anchor;
+    let cursor = || {
+        platform::current_cursor_position()
+            .or(anchor)
+            .map(|(x, y)| Point {
+                x: x.round() as i32,
+                y: y.round() as i32,
+            })
+    };
     let result = if let Some(id) = action {
         let text = p.text.clone();
-        app.launch_action(ui, &id, text, Some(cursor), None)
+        app.launch_action(ui, &id, text, cursor(), None)
     } else if submit && !state.ask_question.trim().is_empty() {
         let text = p.text.clone();
         let q = state.ask_question.clone();
-        app.launch_ask_with_selection(ui, text, q, Some(cursor))
+        app.launch_ask_with_selection(ui, text, q, cursor())
     } else if settings {
         let guidance = state.error.as_deref().and_then(notice);
         app.open_settings_with_guidance(ui, Some("providers"), guidance);

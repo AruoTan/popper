@@ -3,12 +3,14 @@ use crate::theme::{self, PillTone};
 use crate::{
     app::PopperApp,
     attachments::{SelectedAttachment, format_size, read_attachments_from_paths},
+    platform,
 };
 use cpui::{FileDialog, IconName, Key, KeyCode, Ui};
 
 const PICKER: &str = "quick-ask-attach";
 #[derive(Default)]
 pub struct QuickAskState {
+    pub pending_placement: Option<platform::WindowPlacement>,
     pub question: String,
     pub file_dialog_open: bool,
     pub attachments: Vec<SelectedAttachment>,
@@ -99,6 +101,11 @@ pub fn show(ui: &mut Ui<'_>, app: &mut PopperApp) {
     let p = theme::palette(ui);
     let accent = ui.theme().accent;
     let state = &mut app.quick_ask;
+    if let Some(placement) = state.pending_placement.take() {
+        if !platform::position_window_at(ui, placement) {
+            state.pending_placement = Some(placement);
+        }
+    }
     let mut close = ui.take_key(Key::Escape);
     let mut settings = false;
     let mut paths = Vec::new();
@@ -254,7 +261,8 @@ pub fn show(ui: &mut Ui<'_>, app: &mut PopperApp) {
             .iter()
             .map(|a| a.payload.clone())
             .collect();
-        match app.launch_quick_ask(ui, question, attachments) {
+        let origin = platform::window_center(ui).or_else(platform::current_cursor_position);
+        match app.launch_quick_ask(ui, question, attachments, origin) {
             Ok(_) => {
                 app.quick_ask = Default::default();
                 ui.close_window();

@@ -91,7 +91,7 @@ use windows::{
             },
             WindowsAndMessaging::{
                 CallNextHookEx, DispatchMessageW, GetAncestor, GetClassNameW, GetForegroundWindow,
-                GetGUIThreadInfo, GetParent, GetPhysicalCursorPos, GetWindowLongPtrW,
+                GetCursorPos, GetGUIThreadInfo, GetParent, GetPhysicalCursorPos, GetWindowLongPtrW,
                 GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsZoomed,
                 MsgWaitForMultipleObjectsEx, PeekMessageW, PostThreadMessageW, SendMessageTimeoutW,
                 SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, WindowFromPoint,
@@ -7162,7 +7162,7 @@ fn raw_selection_point(point: RawPoint) -> SelectionPoint {
 
 fn current_cursor_position() -> RawPoint {
     let mut point = POINT::default();
-    if unsafe { GetPhysicalCursorPos(&mut point) }.is_ok() {
+    if unsafe { GetPhysicalCursorPos(&mut point).or_else(|_| GetCursorPos(&mut point)) }.is_ok() {
         RawPoint {
             x: point.x,
             y: point.y,
