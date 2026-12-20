@@ -138,3 +138,105 @@ pub fn palette(ui: &Ui<'_>) -> Palette {
         user_bubble_border: t.accent.alpha(0.24),
     }
 }
+
+const CARET_BLINK_MS: u128 = 530;
+
+#[derive(Clone, Copy)]
+struct CaretBlinkState {
+    focused: bool,
+    window_focused: bool,
+    since: std::time::Instant,
+    selection: Option<(usize, usize)>,
+}
+
+pub fn blinking_caret(
+    ui: &mut Ui,
+    key: impl std::hash::Hash,
+    build: impl FnOnce(&mut Ui) -> cpui::Response,
+) -> cpui::Response {
+    let key = ("popper-caret-blink", key);
+    let now = std::time::Instant::now();
+    let previous = ui.local(&key, || CaretBlinkState {
+        focused: false,
+        window_focused: false,
+        since: now,
+        selection: None,
+    });
+    let window_focused = ui.window_focused();
+    let input = ui.input();
+    let active = input.pressed
+        || input.down
+        || !input.keys.is_empty()
+        || !input.text.is_empty()
+        || !input.preedit.is_empty();
+    let restart = !previous.focused || !previous.window_focused || active;
+    let elapsed = now.saturating_duration_since(previous.since).as_millis();
+    let visible = window_focused && (restart || elapsed / CARET_BLINK_MS % 2 == 0);
+    let response = if visible {
+        build(ui)
+    } else {
+        let mut t = ui.theme();
+        t.accent = t.accent.alpha(0.0);
+        ui.with_theme(t, build)
+    };
+    let focused = response.focused();
+    let selection = ui.text_selection(&response).map(|s| (s.caret, s.anchor));
+    let mut since = now;
+    if focused && window_focused {
+        let reset = restart || response.changed() || selection != previous.selection;
+        if reset && !visible {
+            ui.request_repaint();
+        }
+        if !reset {
+            since = previous.since;
+        }
+        let remaining =
+            CARET_BLINK_MS - now.saturating_duration_since(since).as_millis() % CARET_BLINK_MS;
+        ui.request_repaint_after(std::time::Duration::from_millis(remaining as u64));
+    }
+    ui.local_mut(
+        &key,
+        || previous,
+        |state| {
+            *state = CaretBlinkState {
+                focused,
+                window_focused,
+                since,
+                selection,
+            }
+        },
+    );
+    response
+}
+
+pub fn focus_input(ui: &mut Ui, frame: &cpui::Response, input: &cpui::Response) {
+    if frame.clicked() && !input.focused() {
+        ui.focus(input);
+    }
+}
+
+pub fn framed_input(
+    ui: &mut Ui,
+    key: impl std::hash::Hash,
+    width: Option<f32>,
+    build: impl FnOnce(&mut Ui) -> cpui::Response,
+) -> cpui::Response {
+    let t = ui.theme();
+    let row = ui.row();
+    let row = match width {
+        Some(w) => row.w(w),
+        None => row.w_fill(),
+    };
+    let (input, frame) = row
+        .h(t.control_height)
+        .px(10)
+        .items_center()
+        .bg_surface()
+        .rounded(t.radius)
+        .border(1., t.border)
+        .hover(|s| s.border(1., t.border_strong))
+        .focus_within(|s| s.border(1., t.accent))
+        .children_with_response(|ui| blinking_caret(ui, key, build));
+    focus_input(ui, &frame, &input);
+    input
+}

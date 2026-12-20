@@ -11,6 +11,7 @@ use popper_core::{
 pub struct ToolbarState {
     pub selection: Option<SelectionPayload>,
     pub ask_expanded: bool,
+    pub measured_size: Option<(bool, i32, i32)>,
     pub ask_question: String,
     pub error: Option<String>,
 }
@@ -50,29 +51,38 @@ impl ToolbarState {
             .then_some((x as f32, y as f32 + 10.))
     }
     pub(crate) fn size(&self, settings: &PublicSettings) -> (i32, i32) {
-        let (width, height) = if self.ask_expanded {
-            (462, 102)
+        let (width, height) = if let Some((_, w, h)) = self
+            .measured_size
+            .filter(|&(expanded, _, _)| expanded == self.ask_expanded)
+        {
+            (w, h)
         } else {
-            let width = 52
-                + actions(settings)
-                    .iter()
-                    .map(|a| {
-                        35 + label(&a.name)
-                            .chars()
-                            .map(|c| if c.is_ascii() { 8 } else { 12 })
-                            .sum::<i32>()
-                    })
-                    .sum::<i32>();
-            (
-                if self.error.is_some() {
-                    width.max(280)
-                } else {
-                    width
-                },
-                48,
-            )
+            let scale = (settings.result.font_size as f32 / 14.0).max(1.0);
+            if self.ask_expanded {
+                (466, ((108.0 * scale).ceil() as i32).max(108))
+            } else {
+                let button = (40.0 * scale).ceil() as i32;
+                let ascii = (9.0 * scale).ceil() as i32;
+                let wide = (15.0 * scale).ceil() as i32;
+                let width = (128.0 * scale).ceil() as i32
+                    + actions(settings)
+                        .iter()
+                        .map(|a| {
+                            button
+                                + label(&a.name)
+                                    .chars()
+                                    .map(|c| if c.is_ascii() { ascii } else { wide })
+                                    .sum::<i32>()
+                        })
+                        .sum::<i32>();
+                (width, ((56.0 * scale).ceil() as i32).max(56))
+            }
         };
-        (width, height + if self.error.is_some() { 46 } else { 0 })
+        if self.error.is_some() {
+            (width.max(280), height + 46)
+        } else {
+            (width, height)
+        }
     }
     pub fn options(&self, settings: &PublicSettings) -> cpui::Options {
         let (w, h) = self.size(settings);
@@ -145,8 +155,9 @@ pub fn show(ui: &mut Ui<'_>, app: &mut PopperApp) {
     let mut submit = false;
     let mut close = false;
     let mut settings = false;
-    ui.column().w_fill().h_fill().p(6).gap(6).children(|ui| {
-        if state.ask_expanded {
+    ui.column().w_fill().h_fill().p(8).gap(6).children(|ui| {
+        let expanded = state.ask_expanded;
+        let (_, content_resp) = if expanded {
             ui.column()
                 .w(450)
                 .bg_surface()
@@ -154,7 +165,7 @@ pub fn show(ui: &mut Ui<'_>, app: &mut PopperApp) {
                 .rounded_lg()
                 .shadow_md()
                 .gap(0)
-                .children(|ui| {
+                .children_with_response(|ui| {
                     ui.row()
                         .w_fill()
                         .bg(colors.header_bg)
@@ -168,25 +179,28 @@ pub fn show(ui: &mut Ui<'_>, app: &mut PopperApp) {
                                 .muted()
                                 .text_sm()
                                 .w_fill()
-                                .truncate()
-                                .tooltip(&p.text);
+                                .truncate();
+                            let close_hover =
+                                t.foreground.alpha(if t.is_dark() { 0.14 } else { 0.10 });
                             close = ui
                                 .row()
+                                .size(24, 24)
+                                .center()
                                 .rounded_sm()
-                                .hover(|s| s.bg(colors.hover_bg))
-                                .children(|ui| {
-                                    ui.button("关闭")
-                                        .icon(IconName::Close)
-                                        .icon_only()
-                                        .ghost()
-                                        .small()
-                                        .tooltip("关闭")
-                                        .clicked()
-                                });
+                                .hover(|s| s.bg(close_hover))
+                                .active(|s| s.bg(colors.active_bg))
+                                .children_with_response(|ui| {
+                                    ui.icon(IconName::Close)
+                                        .size(14)
+                                        .text_color(t.muted_foreground);
+                                })
+                                .1
+                                .clicked();
                         });
                     ui.separator();
                     ui.column().w_fill().p(6).children(|ui| {
-                        ui.row()
+                        let (input, frame) = ui
+                            .row()
                             .w_fill()
                             .px(8)
                             .py(8)
@@ -195,15 +209,17 @@ pub fn show(ui: &mut Ui<'_>, app: &mut PopperApp) {
                             .bordered()
                             .rounded_md()
                             .focus_within(|s| s.border(1.5, t.accent))
-                            .children(|ui| {
+                            .children_with_response(|ui| {
                                 theme::popper_icon(ui, 18.);
-                                submit = ui
-                                    .text_input(&mut state.ask_question)
-                                    .placeholder("向 AI 询问上述内容")
-                                    .unframed()
-                                    .autofocus()
-                                    .w_fill()
-                                    .submitted();
+                                let input = theme::blinking_caret(ui, "toolbar-ask-input", |ui| {
+                                    ui.text_input(&mut state.ask_question)
+                                        .placeholder("向 AI 询问上述内容")
+                                        .unframed()
+                                        .autofocus()
+                                        .w_fill()
+                                        .response()
+                                });
+                                submit = input.submitted();
                                 submit |= ui
                                     .button("发送")
                                     .primary()
@@ -213,30 +229,38 @@ pub fn show(ui: &mut Ui<'_>, app: &mut PopperApp) {
                                     .disabled(state.ask_question.trim().is_empty())
                                     .tooltip("发送")
                                     .clicked();
+                                input
                             });
+                        theme::focus_input(ui, &frame, &input);
                     });
-                });
+                })
         } else {
             ui.row()
+                .items_center()
+                .gap(4)
+                .px(8)
+                .py(6)
                 .bg_surface()
                 .bordered()
-                .rounded(12)
+                .rounded_full()
                 .shadow_md()
-                .px(6)
-                .py(4)
-                .gap(2)
-                .children(|ui| {
+                .children_with_response(|ui| {
                     let (_, ask) = ui
                         .row()
-                        .size(24, 24)
-                        .center()
-                        .rounded_sm()
-                        .hover(|s| s.bg(colors.accent_soft))
+                        .items_center()
+                        .gap(6)
+                        .px(8)
+                        .py(4)
+                        .rounded_full()
+                        .hover(|s| s.bg(colors.hover_bg))
                         .active(|s| s.bg(colors.active_bg))
-                        .children_with_response(|ui| theme::popper_icon(ui, 18.));
-                    ui.tooltip(&ask, "问 AI");
+                        .children_with_response(|ui| {
+                            theme::popper_icon(ui, 18.);
+                            ui.text("Ask AI").font_medium().truncate();
+                        });
                     if ask.clicked() {
                         state.ask_expanded = true;
+                        state.measured_size = None;
                         state.error = None;
                         ui.focus_window();
                         ui.request_repaint();
@@ -246,24 +270,30 @@ pub fn show(ui: &mut Ui<'_>, app: &mut PopperApp) {
                         ui.column().w(1).h(18).bg(t.border).children(|_| {});
                     }
                     for a in actions {
-                        if ui
+                        let (_, resp) = ui
                             .row()
-                            .rounded_sm()
+                            .items_center()
+                            .gap(4)
+                            .px(8)
+                            .py(4)
+                            .rounded_full()
                             .hover(|s| s.bg(colors.hover_bg))
                             .active(|s| s.bg(colors.active_bg))
-                            .children(|ui| {
-                                ui.button(label(&a.name))
-                                    .ghost()
-                                    .small()
-                                    .icon(icons::action(&a.icon))
-                                    .tooltip(&a.name)
-                                    .clicked()
-                            })
-                        {
+                            .children_with_response(|ui| {
+                                ui.icon(icons::action(&a.icon)).text_color(t.accent);
+                                ui.text(label(&a.name)).text_sm().truncate();
+                            });
+                        if resp.clicked() {
                             action = Some(a.id.clone());
                         }
                     }
-                });
+                })
+        };
+        let rect = content_resp.rect();
+        // Clicking Ask changes the state while this frame still shows the pill.
+        if expanded == state.ask_expanded && rect.w > 0. && rect.h > 0. {
+            let need = (rect.w.ceil() as i32 + 16, rect.h.ceil() as i32 + 16);
+            state.measured_size = Some((expanded, need.0, need.1));
         }
         if let Some(e) = &state.error {
             settings = error_bar(ui, e, "打开设置", 40);
@@ -275,8 +305,10 @@ pub fn show(ui: &mut Ui<'_>, app: &mut PopperApp) {
         return;
     }
     let (w, h) = state.size(&app.public_settings);
-    if ui.window_size() != (w as f32, h as f32) {
+    let (cur_w, cur_h) = ui.window_size();
+    if (cur_w - w as f32).abs() > 1.0 || (cur_h - h as f32).abs() > 1.0 {
         ui.set_window_size(w, h);
+        ui.request_repaint();
     }
     let result = if let Some(id) = action {
         let text = p.text.clone();

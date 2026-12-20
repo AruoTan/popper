@@ -10,6 +10,7 @@ const PICKER: &str = "quick-ask-attach";
 #[derive(Default)]
 pub struct QuickAskState {
     pub question: String,
+    pub file_dialog_open: bool,
     pub attachments: Vec<SelectedAttachment>,
     pub error: Option<String>,
 }
@@ -100,13 +101,18 @@ pub fn show(ui: &mut Ui<'_>, app: &mut PopperApp) {
     let state = &mut app.quick_ask;
     let mut close = ui.take_key(Key::Escape);
     let mut settings = false;
-    let paths = ui
-        .file_dialog_result(PICKER)
-        .unwrap_or_default()
-        .iter()
-        .chain(ui.dropped_files())
-        .cloned()
-        .collect::<Vec<_>>();
+    let mut paths = Vec::new();
+    if let Some(outcome) = ui.file_dialog_outcome(PICKER) {
+        if let cpui::FileDialogOutcome::Chosen(chosen) = outcome {
+            paths.extend_from_slice(chosen);
+        }
+        if state.file_dialog_open {
+            state.file_dialog_open = false;
+            ui.set_always_on_top(true);
+            ui.focus_window();
+        }
+    }
+    paths.extend_from_slice(ui.dropped_files());
     if !paths.is_empty() {
         match read_attachments_from_paths(&state.attachments, &paths) {
             Ok(next) => {
@@ -176,7 +182,8 @@ pub fn show(ui: &mut Ui<'_>, app: &mut PopperApp) {
                 if !state.attachments.is_empty() {
                     ui.column().w_fill().gap(0).children(|ui| state.cards(ui));
                 }
-                ui.column()
+                let (input, frame) = ui
+                    .column()
                     .w_fill()
                     .h_fill()
                     .bg(p.inset_bg)
@@ -184,14 +191,18 @@ pub fn show(ui: &mut Ui<'_>, app: &mut PopperApp) {
                     .rounded_md()
                     .p(8)
                     .focus_within(|s| s.border(1.5, accent))
-                    .children(|ui| {
-                        ui.textarea(&mut state.question)
-                            .unframed()
-                            .autofocus()
-                            .placeholder("有什么想问的？")
-                            .w_fill()
-                            .h_fill();
+                    .children_with_response(|ui| {
+                        theme::blinking_caret(ui, "quick-ask-input", |ui| {
+                            ui.textarea(&mut state.question)
+                                .unframed()
+                                .autofocus()
+                                .placeholder("有什么想问的？")
+                                .w_fill()
+                                .h_fill()
+                                .response()
+                        })
                     });
+                theme::focus_input(ui, &frame, &input);
                 if let Some(e) = &state.error {
                     settings |= error_bar(ui, e, "去设置", 32);
                 }
@@ -204,7 +215,10 @@ pub fn show(ui: &mut Ui<'_>, app: &mut PopperApp) {
                         .icon(IconName::Paperclip)
                         .tooltip("图片、文档或其他文件 · 每个最多 8 MB，合计最多 20 MB")
                         .clicked()
+                        && !state.file_dialog_open
                     {
+                        state.file_dialog_open = true;
+                        ui.set_always_on_top(false);
                         ui.show_file_dialog(PICKER, FileDialog::open_files().title("选择附件"));
                     }
 

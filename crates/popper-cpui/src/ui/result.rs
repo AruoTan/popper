@@ -6,6 +6,7 @@ use crate::{
 };
 use base64::Engine;
 use cpui::{FileDialog, IconName, Shortcut, Ui};
+use cpui_icon::{IconElementExt, IconUiExt, Lucide};
 use popper_core::{
     action_sink::ActionEventSink,
     actions::{ActionService, ChatRole, ConversationTurn},
@@ -18,6 +19,36 @@ use popper_core::{
 };
 use std::time::{Duration, Instant};
 
+#[derive(Clone, Default)]
+pub struct ReplyVersion {
+    pub content: String,
+    pub thinking_content: String,
+    pub generation_notice: Option<String>,
+    pub thinking_open: bool,
+    pub thinking_duration: Option<Duration>,
+}
+#[derive(Clone)]
+pub enum TranscriptItem {
+    User {
+        content: String,
+        attachments: Vec<popper_core::quick_ask::Attachment>,
+    },
+    Assistant {
+        versions: Vec<ReplyVersion>,
+        active: usize,
+    },
+}
+
+enum ReplyAction {
+    None,
+    StartEdit(usize),
+    SaveEdit(usize),
+    CancelEdit,
+    Retry(usize),
+    SwitchVersion(usize, isize),
+    Copy(usize, String),
+}
+
 #[derive(Default)]
 pub struct ResultSessionState {
     pub session_id: String,
@@ -25,15 +56,23 @@ pub struct ResultSessionState {
     pub action_id: String,
     pub action_name: String,
     pub source_text: String,
+    pub show_original: bool,
+    pub original_button_hovered: bool,
     pub pinned: bool,
+    pub file_dialog_open: bool,
     pub was_focused: bool,
     pub pointer_seen: bool,
     pub pointer_left_at: Option<Instant>,
     pub last_known_size: (f32, f32),
     pub resize_pending_at: Option<Instant>,
     pub snapshot: Option<ActionSnapshot>,
-    pub conversation: Vec<ConversationTurn>,
-    pub thinking_open: bool,
+    pub transcript: Vec<TranscriptItem>,
+    pub active_reply_slot: Option<usize>,
+    pub committed_request_id: Option<String>,
+    pub streaming_thinking_open: bool,
+    pub suppress_auto_scroll: bool,
+    pub thinking_started_at: Option<Instant>,
+    pub thinking_elapsed: Option<Duration>,
     pub selected_provider_id: Option<String>,
     pub selected_model_id: Option<String>,
     pub target_language: Option<Lang>,
@@ -51,7 +90,9 @@ pub struct ResultSessionState {
     pub follow_up: String,
     pub follow_up_attachments: Vec<SelectedAttachment>,
     pub error: Option<String>,
-    pub copied_feedback_until: Option<Instant>,
+    pub copied_feedback: Option<(usize, Instant)>,
+    pub editing_reply: Option<usize>,
+    pub editing_draft: String,
     pub suggesting_query: bool,
     pub adding_generation: Option<u64>,
 }
@@ -81,25 +122,83 @@ pub fn target(text: &str, settings: &PublicSettings) -> Lang {
     }
 }
 impl ResultSessionState {
-    pub fn sync(&mut self, a: &ActionService) {
-        if let Some(snapshot) = a.get_snapshot(&self.session_id) {
-            if self
-                .snapshot
-                .as_ref()
-                .is_none_or(|x| x.request_id != snapshot.request_id)
-            {
-                self.invalidate();
-                self.thinking_open = false;
-            }
-            if snapshot.error_message.is_some()
-                || self.snapshot.as_ref().is_none_or(|old| {
-                    old.request_id != snapshot.request_id || old.status != snapshot.status
+    fn clear_edit(&mut self) {
+        self.editing_reply = None;
+        self.editing_draft.clear();
+    }
+
+    pub fn init_from_turns(&mut self, turns: Vec<ConversationTurn>) {
+        self.transcript = turns
+            .into_iter()
+            .filter_map(|turn| {
+                Some(match turn.role {
+                    ChatRole::System => return None,
+                    ChatRole::User => TranscriptItem::User {
+                        content: turn.content,
+                        attachments: turn.attachments,
+                    },
+                    ChatRole::Assistant => TranscriptItem::Assistant {
+                        versions: vec![ReplyVersion {
+                            content: turn.content,
+                            ..Default::default()
+                        }],
+                        active: 0,
+                    },
                 })
-            {
-                self.error = snapshot.error_message.clone();
-            }
-            self.snapshot = Some(snapshot);
+            })
+            .collect();
+        if matches!(self.transcript.last(), Some(TranscriptItem::User { .. })) {
+            self.push_reply();
         }
+        if matches!(
+            self.transcript.last(),
+            Some(TranscriptItem::Assistant { versions, .. }) if !versions.is_empty()
+        ) {
+            self.committed_request_id = self.snapshot.as_ref().map(|x| x.request_id.clone());
+        }
+    }
+    fn push_reply(&mut self) {
+        self.active_reply_slot = Some(self.transcript.len());
+        self.transcript.push(TranscriptItem::Assistant {
+            versions: vec![],
+            active: 0,
+        });
+    }
+    fn assistant_index_of(&self, slot: usize) -> usize {
+        self.transcript[..slot]
+            .iter()
+            .filter(|item| matches!(item, TranscriptItem::Assistant { .. }))
+            .count()
+    }
+    fn last_assistant_slot(&self) -> Option<usize> {
+        self.transcript
+            .iter()
+            .rposition(|item| matches!(item, TranscriptItem::Assistant { .. }))
+    }
+    fn active_reply_content(&self, slot: usize) -> &str {
+        match &self.transcript[slot] {
+            TranscriptItem::Assistant { versions, active } => {
+                versions.get(*active).map_or("", |v| v.content.as_str())
+            }
+            _ => "",
+        }
+    }
+    fn retry_slot(&mut self, a: &ActionService, sink: &CpuiActionSink, slot: usize) {
+        match a.retry_assistant_turn(sink, &self.session_id, self.assistant_index_of(slot)) {
+            Ok(_) => {
+                self.active_reply_slot = Some(slot);
+                self.suppress_auto_scroll = false;
+                self.streaming_thinking_open = false;
+                self.thinking_started_at = None;
+                self.thinking_elapsed = None;
+                self.error = None;
+                self.clear_edit();
+                self.sync(a)
+            }
+            Err(e) => self.error = Some(e.to_string()),
+        }
+    }
+    pub fn sync(&mut self, a: &ActionService) {
         if let Some(route) = a.session_route(&self.session_id) {
             (self.selected_provider_id, self.selected_model_id) = (Some(route.0), Some(route.1));
         }
@@ -111,7 +210,7 @@ impl ResultSessionState {
             if self
                 .dictionary
                 .as_ref()
-                .is_none_or(|old| old.query_generation != d.query_generation)
+                .is_none_or(|old| old.query_generation != d.query_generation || old.mode != d.mode)
             {
                 self.dictionary_query_input = d.query.clone();
                 self.audio_key.clear();
@@ -119,11 +218,84 @@ impl ResultSessionState {
                 self.eudic_status = None;
                 self.invalidate();
                 if d.mode == "dictionary" {
-                    self.conversation.clear();
+                    self.transcript.clear();
+                    self.active_reply_slot = None;
+                    self.committed_request_id = None;
+                    self.thinking_started_at = None;
+                    self.thinking_elapsed = None;
+                    self.clear_edit();
                     self.source_text = d.query.clone();
                 }
             }
             self.dictionary = Some(d)
+        }
+        if let Some(snapshot) = a.get_snapshot(&self.session_id) {
+            if self
+                .snapshot
+                .as_ref()
+                .is_none_or(|x| x.request_id != snapshot.request_id)
+            {
+                self.invalidate();
+                self.copied_feedback = None;
+                self.clear_edit();
+                self.suppress_auto_scroll = false;
+                self.streaming_thinking_open = false;
+                self.thinking_started_at = None;
+                self.thinking_elapsed = None;
+            }
+            if snapshot.error_message.is_some()
+                || self.snapshot.as_ref().is_none_or(|old| {
+                    old.request_id != snapshot.request_id || old.status != snapshot.status
+                })
+            {
+                self.error = snapshot.error_message.clone();
+            }
+
+            if !self
+                .dictionary
+                .as_ref()
+                .is_some_and(|d| d.mode == "dictionary")
+            {
+                if !snapshot.thinking_content.is_empty() && self.thinking_started_at.is_none() {
+                    self.thinking_started_at = Some(Instant::now());
+                }
+                if self.thinking_elapsed.is_none()
+                    && let Some(started) = self.thinking_started_at
+                    && (!snapshot.content.is_empty()
+                        || snapshot.status != ActionSnapshotStatus::Running)
+                {
+                    self.thinking_elapsed = Some(started.elapsed().max(Duration::from_millis(100)));
+                }
+                if self.last_assistant_slot().is_none() {
+                    self.push_reply();
+                }
+                if self.committed_request_id.as_deref() != Some(snapshot.request_id.as_str())
+                    && snapshot.status != ActionSnapshotStatus::Running
+                {
+                    if snapshot.status == ActionSnapshotStatus::Completed
+                        && let Some(slot) = self
+                            .active_reply_slot
+                            .or_else(|| self.last_assistant_slot())
+                        && let TranscriptItem::Assistant { versions, active } =
+                            &mut self.transcript[slot]
+                    {
+                        versions.push(ReplyVersion {
+                            content: snapshot.content.clone(),
+                            thinking_content: snapshot.thinking_content.clone(),
+                            generation_notice: snapshot
+                                .generation_notice
+                                .as_ref()
+                                .map(|n| n.message.clone()),
+                            thinking_open: self.streaming_thinking_open,
+                            thinking_duration: self.thinking_elapsed,
+                        });
+                        *active = versions.len() - 1;
+                    }
+                    self.committed_request_id = Some(snapshot.request_id.clone());
+                    self.active_reply_slot = None;
+                }
+            }
+            self.snapshot = Some(snapshot);
         }
     }
     fn invalidate(&mut self) {
@@ -177,14 +349,22 @@ impl ResultSessionState {
             m.clone(),
         ) {
             Ok(_) => {
+                self.clear_edit();
                 if let (Some(p), Some(m)) = (p, m) {
                     self.selected_provider_id = Some(p);
                     self.selected_model_id = Some(m);
                 }
                 if change_language {
-                    self.conversation.clear();
+                    self.transcript.clear();
+                }
+                self.suppress_auto_scroll = false;
+                self.active_reply_slot = self.last_assistant_slot();
+                if self.active_reply_slot.is_none() {
+                    self.push_reply();
                 }
                 self.target_language = lang;
+                self.thinking_started_at = None;
+                self.thinking_elapsed = None;
                 self.sync(a)
             }
             Err(e) => self.error = Some(e.to_string()),
@@ -216,21 +396,14 @@ impl ResultSessionState {
         match result {
             Err(e) => self.error = Some(e.to_string()),
             Ok(dict) => {
+                self.suppress_auto_scroll = false;
+                self.clear_edit();
                 if !dict {
-                    if let Some(x) = &self.snapshot
-                        && !x.content.is_empty()
-                    {
-                        self.conversation.push(ConversationTurn {
-                            role: ChatRole::Assistant,
-                            content: x.content.clone(),
-                            attachments: vec![],
-                        });
-                    }
-                    self.conversation.push(ConversationTurn {
-                        role: ChatRole::User,
+                    self.transcript.push(TranscriptItem::User {
                         content: text,
                         attachments,
                     });
+                    self.push_reply();
                 }
                 self.follow_up.clear();
                 self.follow_up_attachments.clear();
@@ -300,10 +473,13 @@ impl ResultSessionState {
     ) {
         let before = self.dictionary_query_input.clone();
         let submit = ui.row().w_fill().gap(6).children(|ui| {
-            let enter = ui
-                .text_input(&mut self.dictionary_query_input)
-                .w_fill()
-                .submitted();
+            let enter = theme::framed_input(ui, ("dict-query", &self.session_id), None, |ui| {
+                ui.text_input(&mut self.dictionary_query_input)
+                    .w_fill()
+                    .unframed()
+                    .response()
+            })
+            .submitted();
             ui.button("查词").small().clicked() || enter
         });
         if submit {
@@ -514,18 +690,384 @@ pub fn show(
             .children(|ui| result_card(ui, s, a, sink, settings))
     })
 }
-fn answer(ui: &mut Ui<'_>, content: &str) {
-    if !content.is_empty() {
-        ui.card()
-            .w_fill()
-            .bg_surface()
-            .bordered()
-            .shadow_sm()
-            .p(12)
-            .gap(8)
-            .children(|ui| markdown::render_markdown(ui, content));
-    }
+fn reply_icon(ui: &mut Ui<'_>, icon: IconName, color: cpui::Color, disabled: bool) -> bool {
+    let p = theme::palette(ui);
+    let button = ui.row().size(28, 28).center().rounded_sm();
+    let button = if disabled {
+        button.opacity(0.4)
+    } else {
+        button
+            .hover(|s| s.bg(p.hover_bg))
+            .active(|s| s.bg(p.active_bg))
+    };
+    button
+        .children_with_response(|ui| {
+            ui.icon(icon).size(15).text_color(color);
+        })
+        .1
+        .clicked()
+        && !disabled
 }
+
+fn render_thinking(
+    ui: &mut Ui<'_>,
+    text: &str,
+    open: &mut bool,
+    thinking_active: bool,
+    duration: Option<Duration>,
+    defer_expand: bool,
+) -> bool {
+    if text.is_empty() {
+        return false;
+    }
+    let t = ui.theme().clone();
+    let status = if thinking_active {
+        ui.request_repaint_after(Duration::from_millis(100));
+        "正在深度思考"
+    } else {
+        "已深度思考"
+    };
+    let label = match duration {
+        Some(d) => format!("{status} · {:.1}s", d.as_secs_f32()),
+        None => status.to_owned(),
+    };
+    let mut just_expanded = false;
+    ui.column().w_fill().gap(6).children(|ui| {
+        let (_, trigger) = ui
+            .row()
+            .items_center()
+            .gap(6)
+            .py(2)
+            .children_with_response(|ui| {
+                if thinking_active {
+                    ui.spinner().size(15);
+                } else {
+                    ui.lucide(Lucide::Sparkles)
+                        .size(15)
+                        .color(t.muted_foreground);
+                }
+                ui.text(&label)
+                    .text_sm()
+                    .text_color(t.muted_foreground)
+                    .tabular_nums(true);
+                ui.icon(if *open {
+                    IconName::ChevronUp
+                } else {
+                    IconName::ChevronDown
+                })
+                .size(14)
+                .text_color(t.muted_foreground);
+            });
+        if trigger.clicked() {
+            *open = !*open;
+            just_expanded = *open;
+            // This frame already has stick_to_end enabled. Grow the row on the next frame.
+            if just_expanded && defer_expand {
+                ui.request_repaint();
+                return;
+            }
+        }
+        if *open {
+            ui.row()
+                .w_fill()
+                .items_stretch()
+                .pl(7)
+                .gap(10)
+                .children(|ui| {
+                    ui.column()
+                        .w(2)
+                        .rounded_full()
+                        .bg(t.border_strong)
+                        .children(|_| {});
+                    ui.column()
+                        .w_fill()
+                        .text_color(t.muted_foreground)
+                        .text_sm()
+                        .gap(4)
+                        .children(|ui| markdown::render_markdown(ui, text));
+                });
+        }
+    });
+    just_expanded
+}
+fn render_reply(
+    ui: &mut Ui<'_>,
+    s: &mut ResultSessionState,
+    target: usize,
+    running: bool,
+    streaming_at_end: bool,
+    action: &mut ReplyAction,
+) {
+    use IconName::*;
+    let editing = s.editing_reply == Some(target);
+    let t = ui.theme().clone();
+    ui.key(("reply", target), |ui| {
+        ui.column().w_fill().px(2).py(2).gap(6).children(|ui| {
+            if running && s.active_reply_slot == Some(target) {
+                if let Some(x) = &s.snapshot {
+                    let thinking_active = x.content.is_empty();
+                    let duration = if thinking_active {
+                        s.thinking_started_at.map(|t| t.elapsed())
+                    } else {
+                        s.thinking_elapsed
+                    };
+                    if render_thinking(
+                        ui,
+                        &x.thinking_content,
+                        &mut s.streaming_thinking_open,
+                        thinking_active,
+                        duration,
+                        streaming_at_end,
+                    ) {
+                        s.suppress_auto_scroll = true;
+                    }
+                    if x.content.is_empty() && x.thinking_content.is_empty() {
+                        ui.row().items_center().gap(6).py(2).children(|ui| {
+                            ui.spinner().size(15);
+                            ui.text("正在生成回答…").text_sm().muted();
+                        });
+                    } else if !x.content.is_empty() {
+                        markdown::render_markdown(ui, &x.content);
+                    }
+                }
+                return;
+            }
+            let TranscriptItem::Assistant { versions, active } = &mut s.transcript[target] else {
+                return;
+            };
+            let count = versions.len();
+            let active = *active;
+            let Some(version) = versions.get_mut(active) else {
+                return;
+            };
+            if render_thinking(
+                ui,
+                &version.thinking_content,
+                &mut version.thinking_open,
+                false,
+                version.thinking_duration,
+                streaming_at_end,
+            ) {
+                s.suppress_auto_scroll = true;
+            }
+            if editing {
+                let metrics = ui.font_system().metrics(cpui::Font::ui(t.font_size));
+                let line = (metrics.ascent + metrics.descent).ceil();
+                let advance = (t.font_size * 1.5).max(line).round();
+                let previous = ui.local("edit-response", || None::<cpui::Response>);
+                let last_width = ui.local("edit-width", || 0.0_f32);
+                let old_draft = s.editing_draft.clone();
+                let measured = if s.editing_draft.is_empty() {
+                    advance
+                } else {
+                    previous
+                        .and_then(|resp| ui.scroll_metrics(&resp))
+                        .map(|m| m.extent)
+                        .filter(|&e| e > 0.0)
+                        .unwrap_or_else(|| s.editing_draft.lines().count().max(1) as f32 * advance)
+                };
+                let input_h = measured.max(advance);
+                let (response, frame) = ui
+                    .column()
+                    .w_fill()
+                    .bg_surface()
+                    .rounded_md()
+                    .border(1., t.border)
+                    .hover(|s| s.border(1., t.border_strong))
+                    .focus_within(|s| s.border(1., t.accent))
+                    .p(10)
+                    .children_with_response(|ui| {
+                        theme::blinking_caret(ui, ("edit-reply", &s.session_id, target), |ui| {
+                            ui.textarea(&mut s.editing_draft)
+                                .unframed()
+                                .w_fill()
+                                .h(input_h)
+                                .autofocus()
+                                .response()
+                        })
+                    });
+                theme::focus_input(ui, &frame, &response);
+                ui.local_mut("edit-response", || None, |last| *last = Some(response));
+                if previous.is_none()
+                    || s.editing_draft != old_draft
+                    || (frame.rect().w - last_width).abs() > 0.5
+                {
+                    ui.local_mut("edit-width", || 0.0_f32, |w| *w = frame.rect().w);
+                    ui.request_repaint();
+                }
+                ui.row().w_fill().justify_end().gap(4).children(|ui| {
+                    if ui.button("取消").outline().small().clicked() {
+                        *action = ReplyAction::CancelEdit;
+                    }
+                    if ui.button("保存").primary().small().clicked() {
+                        *action = ReplyAction::SaveEdit(target);
+                    }
+                });
+                return;
+            }
+            let content = &version.content;
+            markdown::render_markdown(ui, content);
+            if let Some(n) = &version.generation_notice {
+                ui.column()
+                    .w_fill()
+                    .bg_muted()
+                    .rounded_md()
+                    .px(10)
+                    .py(6)
+                    .children(|ui| {
+                        ui.text(n).w_fill().muted();
+                    });
+            }
+            ui.row()
+                .w_fill()
+                .justify_start()
+                .items_center()
+                .gap(4)
+                .children(|ui| {
+                    if reply_icon(ui, Edit, t.muted_foreground, running) {
+                        *action = ReplyAction::StartEdit(target);
+                    }
+                    if reply_icon(ui, Refresh, t.muted_foreground, running) {
+                        *action = ReplyAction::Retry(target);
+                    }
+                    let copied = s
+                        .copied_feedback
+                        .is_some_and(|(id, until)| id == target && until > Instant::now());
+                    let (icon, color) = if copied {
+                        (Check, t.success)
+                    } else {
+                        (Copy, t.muted_foreground)
+                    };
+                    if reply_icon(ui, icon, color, false) {
+                        *action = ReplyAction::Copy(target, content.to_owned());
+                    }
+                    if count > 1 {
+                        if reply_icon(ui, ChevronLeft, t.muted_foreground, running || active == 0) {
+                            *action = ReplyAction::SwitchVersion(target, -1);
+                        }
+                        ui.text(format!("{} / {}", active + 1, count))
+                            .text_sm()
+                            .muted()
+                            .tabular_nums(true);
+                        if reply_icon(
+                            ui,
+                            ChevronRight,
+                            t.muted_foreground,
+                            running || active + 1 >= count,
+                        ) {
+                            *action = ReplyAction::SwitchVersion(target, 1);
+                        }
+                    }
+                });
+        });
+    });
+}
+
+fn result_model_select(
+    ui: &mut Ui<'_>,
+    session_id: &str,
+    route: &mut (String, String),
+    options: &[((String, String), String)],
+    trigger_w: f32,
+    window_w: f32,
+) -> bool {
+    let t = ui.theme();
+    let p = theme::palette(ui);
+    let current_label = options
+        .iter()
+        .find(|(k, _)| k == route)
+        .map(|(_, label)| label.as_str())
+        .unwrap_or("选择模型");
+    let state_key = ("result-model-select", session_id);
+    let state = ui.local(state_key, || (false, false));
+    let border_color = match state {
+        (true, _) => t.accent,
+        (false, true) => t.border_strong,
+        _ => t.border,
+    };
+    let (_, trigger) = ui
+        .row()
+        .w(trigger_w)
+        .h(26)
+        .px(10)
+        .gap(6)
+        .items_center()
+        .bg_surface()
+        .rounded(t.radius_sm)
+        .border(1., border_color)
+        .children_with_response(|ui| {
+            ui.text(current_label).text_sm().w_fill().truncate();
+            ui.icon(IconName::ChevronDown)
+                .size(13)
+                .text_color(t.muted_foreground);
+        });
+    let mut changed = false;
+    let is_open = ui
+        .popover(&trigger)
+        .children(|ui| {
+            let max_text_w = options
+                .iter()
+                .map(|(_, label)| ui.font_system().measure(cpui::Font::ui(t.font_size), label))
+                .fold(0.0, f32::max);
+            let min_w = (trigger_w - t.spacing * 4.0 - 2.0).max(120.0);
+            let max_w = (window_w - 36.0).max(min_w);
+            // Padding, gap, checkmark and extra space for medium weight.
+            let list_w = (max_text_w + 52.0).clamp(min_w, max_w);
+            let active_bg = if t.is_dark() {
+                cpui::Color::hex(0x4a90ff).alpha(0.22)
+            } else {
+                cpui::Color::hex(0xe3effe)
+            };
+            ui.scroll().w(list_w).max_h(260).children(|ui| {
+                ui.column().w_fill().gap(2).children(|ui| {
+                    for (key, label) in options {
+                        let selected = *route == *key;
+                        let row = ui
+                            .row()
+                            .w_fill()
+                            .px(10)
+                            .py(6)
+                            .gap(12)
+                            .rounded(7)
+                            .items_center();
+                        let row = if selected {
+                            row.bg(active_bg)
+                        } else {
+                            row.hover(|s| s.bg(p.hover_bg))
+                        };
+                        let (_, response) = row.children_with_response(|ui| {
+                            if selected {
+                                ui.text(label)
+                                    .font_medium()
+                                    .text_color(t.accent)
+                                    .w_fill()
+                                    .truncate();
+                                ui.icon(IconName::Check).size(14).text_color(t.accent);
+                            } else {
+                                ui.text(label).w_fill().truncate();
+                                ui.row().w(14).h(14).children(|_| {});
+                            }
+                        });
+                        if response.clicked() {
+                            if !selected {
+                                *route = key.clone();
+                                changed = true;
+                            }
+                            ui.close_popover();
+                        }
+                    }
+                });
+            });
+        })
+        .is_some();
+    let next = (is_open, trigger.hovered());
+    if next != state {
+        ui.local_mut(state_key, || (false, false), |v| *v = next);
+        ui.request_repaint();
+    }
+    changed
+}
+
 fn result_card(
     ui: &mut Ui<'_>,
     s: &mut ResultSessionState,
@@ -545,6 +1087,7 @@ fn result_card(
             .is_some_and(|d| d.status == "loading" && d.mode == "dictionary");
     let mut open = false;
     let mut retry = false;
+    let mut action = ReplyAction::None;
     let p = theme::palette(ui);
     let accent = ui.theme().accent;
     let danger = ui.theme().danger;
@@ -567,9 +1110,6 @@ fn result_card(
             ui.text(&s.action_name)
                 .font_weight(cpui::FontWeight::BOLD)
                 .tooltip(&s.source_text);
-            if running {
-                ui.spinner();
-            }
             let mut options = vec![];
             let current = s
                 .selected_provider_id
@@ -598,12 +1138,16 @@ fn result_card(
                 options.insert(0, (current.clone(), "选择模型".into()));
             }
             let mut route = current;
-            let reserved = if translate { 338.0 } else { 274.0 };
-            let route_changed = ui
-                .select(&mut route, &options)
-                .small()
-                .w((width - reserved).clamp(84.0, 180.0))
-                .changed();
+            let is_dictionary = s
+                .dictionary
+                .as_ref()
+                .is_some_and(|d| d.mode == "dictionary");
+            let has_original = !is_dictionary && !s.source_text.trim().is_empty();
+            let reserved =
+                if translate { 282.0 } else { 218.0 } + if has_original { 64.0 } else { 0.0 };
+            let trigger_w = (width - reserved).clamp(84.0, 180.0);
+            let route_changed =
+                result_model_select(ui, &s.session_id, &mut route, &options, trigger_w, width);
             let mut lang = s.target_language.unwrap_or(ZhCn);
             let lang_changed = translate
                 && ui
@@ -631,6 +1175,39 @@ fn result_card(
                 s.retry(a, sink, route_changed.then_some(route), target);
             }
             ui.spacer();
+            if has_original {
+                let muted = ui.theme().muted_foreground;
+                let button = ui.row().h(26).px(8).center().rounded_sm();
+                let button = if s.show_original {
+                    button
+                        .bg(p.accent_soft)
+                        .border(1., p.accent_border)
+                        .text_color(accent)
+                } else {
+                    button
+                        .text_color(if s.original_button_hovered {
+                            accent
+                        } else {
+                            muted
+                        })
+                        .hover(|st| st.bg(p.accent_soft))
+                };
+                let (_, response) = button.children_with_response(|ui| {
+                    ui.text(if s.show_original {
+                        "隐藏原文"
+                    } else {
+                        "显示原文"
+                    })
+                    .text_sm();
+                });
+                if s.original_button_hovered != response.hovered() {
+                    s.original_button_hovered = response.hovered();
+                    ui.request_repaint();
+                }
+                if response.clicked() {
+                    s.show_original = !s.show_original;
+                }
+            }
             if ui
                 .row()
                 .rounded_sm()
@@ -651,53 +1228,12 @@ fn result_card(
                 s.pinned = !s.pinned;
                 ui.set_always_on_top(s.pinned);
             }
-            let copied = s.copied_feedback_until.is_some_and(|t| t > Instant::now());
-            if icon(
-                ui,
-                if copied { Check } else { Copy },
-                if copied { "已复制" } else { "复制回答" },
-            ) {
-                let defs = s
-                    .dictionary
-                    .as_ref()
-                    .filter(|d| d.mode == "dictionary")
-                    .and_then(|d| d.entry.as_ref())
-                    .map(|x| x.definitions.join("\n"));
-                let text = defs
-                    .as_deref()
-                    .or_else(|| {
-                        s.snapshot
-                            .as_ref()
-                            .map(|x| x.content.as_str())
-                            .filter(|x| !x.is_empty())
-                    })
-                    .or_else(|| {
-                        s.conversation
-                            .iter()
-                            .rev()
-                            .find(|x| x.role == ChatRole::Assistant)
-                            .map(|x| x.content.as_str())
-                    });
-                if let Some(text) = text {
-                    match platform::copy_to_clipboard(Some(ui), text) {
-                        Ok(()) => {
-                            let delay = Duration::from_millis(1400);
-                            s.copied_feedback_until = Some(Instant::now() + delay);
-                            ui.request_repaint();
-                            ui.request_repaint_after(delay);
-                        }
-                        Err(e) => s.error = Some(e),
-                    }
-                }
-            }
             if running {
                 if icon(ui, Stop, "停止")
                     && let Err(e) = a.cancel(sink, &s.session_id)
                 {
                     s.error = Some(e.to_string())
                 }
-            } else {
-                retry = icon(ui, Refresh, "重试");
             }
             open = icon(ui, Settings, "设置");
             if icon(ui, Close, "关闭") {
@@ -705,16 +1241,20 @@ fn result_card(
             }
         });
     ui.separator();
+    let is_dictionary = s
+        .dictionary
+        .as_ref()
+        .is_some_and(|d| d.mode == "dictionary");
+    let streaming_at_end = running
+        && !is_dictionary
+        && !s.suppress_auto_scroll
+        && s.active_reply_slot
+            .is_none_or(|slot| slot + 1 >= s.transcript.len());
     ui.scroll()
         .bg(p.canvas_bg)
         .w_fill()
         .h_fill()
-        .when(
-            !s.dictionary
-                .as_ref()
-                .is_some_and(|d| d.mode == "dictionary"),
-            |area| area.stick_to_end(),
-        )
+        .when(streaming_at_end, |area| area.stick_to_end())
         .children(|ui| {
             ui.column().w_fill().px(16).py(14).gap(12).children(|ui| {
                 if let Some(d) = s
@@ -725,31 +1265,29 @@ fn result_card(
                 {
                     s.dictionary_panel(ui, a, sink, &d);
                 } else {
-                    if !s.source_text.is_empty() {
-                        ui.row()
+                    if s.show_original && !s.source_text.trim().is_empty() {
+                        ui.scroll()
                             .w_fill()
+                            .max_h(150)
                             .bg_surface()
                             .bordered()
                             .rounded_md()
                             .px(10)
-                            .py(7)
-                            .gap(9)
+                            .py(8)
                             .children(|ui| {
-                                ui.column()
-                                    .w(3)
-                                    .h_fill()
-                                    .rounded_full()
-                                    .bg(accent)
-                                    .children(|_| {});
-                                ui.column().w_fill().gap(5).children(|ui| {
-                                    theme::pill(ui, "原文", PillTone::Accent);
-                                    ui.text(preview(&s.source_text, 200)).w_fill().selectable();
-                                });
+                                ui.text(&s.source_text)
+                                    .w_fill()
+                                    .muted()
+                                    .text_sm()
+                                    .selectable();
                             });
                     }
-                    for turn in &s.conversation {
-                        match turn.role {
-                            ChatRole::User => {
+                    for i in 0..s.transcript.len() {
+                        match &s.transcript[i] {
+                            TranscriptItem::User {
+                                content,
+                                attachments,
+                            } => {
                                 ui.column()
                                     .w_fill()
                                     .rounded(12)
@@ -759,12 +1297,12 @@ fn result_card(
                                     .bg(p.user_bubble_bg)
                                     .border(1., p.user_bubble_border)
                                     .children(|ui| {
-                                        if !turn.content.is_empty() {
-                                            ui.text(&turn.content).w_fill().selectable();
+                                        if !content.is_empty() {
+                                            ui.text(content).w_fill().selectable();
                                         }
-                                        if !turn.attachments.is_empty() {
+                                        if !attachments.is_empty() {
                                             ui.flow().w_fill().gap(4).children(|ui| {
-                                                for file in &turn.attachments {
+                                                for file in attachments {
                                                     ui.badge(preview(&file.name, 22))
                                                         .tooltip(&file.name);
                                                 }
@@ -772,47 +1310,9 @@ fn result_card(
                                         }
                                     });
                             }
-                            ChatRole::Assistant => answer(ui, &turn.content),
-                            ChatRole::System => {}
-                        }
-                    }
-                    if let Some(x) = &s.snapshot {
-                        if !x.thinking_content.is_empty() {
-                            ui.row()
-                                .w_fill()
-                                .bg(p.accent_soft)
-                                .gap(6)
-                                .rounded_md()
-                                .px(10)
-                                .py(6)
-                                .children(|ui| {
-                                    ui.icon(Lightbulb).text_color(accent);
-                                    ui.column().w_fill().children(|ui| {
-                                        ui.collapsible(if running {
-                                            "正在思考…"
-                                        } else {
-                                            "思考过程"
-                                        })
-                                        .open(&mut s.thinking_open)
-                                        .children(|ui| {
-                                            markdown::render_markdown(ui, &x.thinking_content)
-                                        });
-                                    });
-                                });
-                        } else if running && x.content.is_empty() {
-                            ui.text("正在生成回答…").muted();
-                        }
-                        answer(ui, &x.content);
-                        if let Some(n) = &x.generation_notice {
-                            ui.column()
-                                .w_fill()
-                                .bg_muted()
-                                .rounded_md()
-                                .px(10)
-                                .py(6)
-                                .children(|ui| {
-                                    ui.text(&n.message).w_fill().muted();
-                                });
+                            TranscriptItem::Assistant { .. } => {
+                                render_reply(ui, s, i, running, streaming_at_end, &mut action)
+                            }
                         }
                     }
                 }
@@ -835,6 +1335,48 @@ fn result_card(
                 }
             });
         });
+    match action {
+        ReplyAction::None => {}
+        ReplyAction::StartEdit(target) => {
+            s.editing_draft = s.active_reply_content(target).to_owned();
+            s.editing_reply = Some(target);
+        }
+        ReplyAction::SaveEdit(slot) | ReplyAction::SwitchVersion(slot, _) => {
+            let idx = s.assistant_index_of(slot);
+            if let TranscriptItem::Assistant { versions, active } = &mut s.transcript[slot] {
+                let (next, content) = match action {
+                    ReplyAction::SwitchVersion(_, delta) => {
+                        let next = active.saturating_add_signed(delta).min(versions.len() - 1);
+                        (next, versions[next].content.clone())
+                    }
+                    _ => (*active, s.editing_draft.clone()),
+                };
+                if a.update_assistant_message(&s.session_id, idx, content) {
+                    *active = next;
+                    if matches!(action, ReplyAction::SaveEdit(_)) {
+                        versions[next].content = std::mem::take(&mut s.editing_draft);
+                    }
+                    if s.editing_reply == Some(slot) {
+                        s.clear_edit();
+                    }
+                    s.copied_feedback = None;
+                } else {
+                    s.error = Some("无法同步回复，请重试。".into());
+                }
+            }
+        }
+        ReplyAction::CancelEdit => s.clear_edit(),
+        ReplyAction::Retry(slot) => s.retry_slot(a, sink, slot),
+        ReplyAction::Copy(target, text) => match platform::copy_to_clipboard(Some(ui), &text) {
+            Ok(()) => {
+                let delay = Duration::from_millis(1400);
+                s.copied_feedback = Some((target, Instant::now() + delay));
+                ui.request_repaint();
+                ui.request_repaint_after(delay);
+            }
+            Err(e) => s.error = Some(e),
+        },
+    }
     if retry {
         if let Some(d) = s.dictionary.as_ref().filter(|d| d.mode == "dictionary") {
             s.lookup(a, sink, &d.query.clone())
@@ -842,12 +1384,12 @@ fn result_card(
             s.retry(a, sink, None, s.target_language)
         }
     }
-    ui.separator();
     ui.column()
-        .bg_surface()
+        .bg(p.canvas_bg)
         .w_fill()
         .px(12)
-        .py(10)
+        .pt(4)
+        .pb(12)
         .gap(6)
         .children(|ui| composer(ui, s, a, sink, running));
     open
@@ -862,13 +1404,20 @@ fn composer(
     use IconName::*;
     let translate = s.action_id == "translate";
     let picker = format!("result-{}", s.session_id);
-    let paths = ui
-        .file_dialog_result(&picker)
-        .unwrap_or_default()
-        .iter()
-        .chain(ui.dropped_files())
-        .cloned()
-        .collect::<Vec<_>>();
+    let mut paths = Vec::new();
+    if let Some(outcome) = ui.file_dialog_outcome(&picker) {
+        if let cpui::FileDialogOutcome::Chosen(chosen) = outcome {
+            paths.extend_from_slice(chosen);
+        }
+        if s.file_dialog_open {
+            s.file_dialog_open = false;
+            if s.pinned {
+                ui.set_always_on_top(true);
+            }
+            ui.focus_window();
+        }
+    }
+    paths.extend_from_slice(ui.dropped_files());
     if !paths.is_empty() {
         match read_attachments_from_paths(&s.follow_up_attachments, &paths) {
             Ok(files) => {
@@ -918,65 +1467,131 @@ fn composer(
     }
     let old = s.follow_up.clone();
     ui.key("follow-up-input", |ui| {
-        ui.row().w_fill().gap(6).children(|ui| {
-            if icon(ui, Paperclip, "添加附件") {
-                ui.show_file_dialog(&picker, FileDialog::open_files().title("选择附件"));
-            }
-            // Consume Enter before the multiline editor handles it, only for this editor.
-            let previous = ui.local("composer-response", || None::<cpui::Response>);
-            if previous.is_some_and(|response| response.focused())
-                && !ui.input().shift
-                && ui.input().preedit.is_empty()
+        let t = ui.theme().clone();
+        let p = theme::palette(ui);
+        // Consume Enter before the multiline editor handles it, only for this editor.
+        let previous = ui.local("composer-response", || None::<cpui::Response>);
+        if previous.is_some_and(|response| response.focused())
+            && !ui.input().shift
+            && ui.input().preedit.is_empty()
+        {
+            let command = ui.shortcut_pressed(Shortcut::command(cpui::Key::Enter));
+            if command
+                || previous.is_some_and(|response| ui.key_pressed_on(&response, cpui::Key::Enter))
             {
-                let command = ui.shortcut_pressed(Shortcut::command(cpui::Key::Enter));
-                if command
-                    || previous
-                        .is_some_and(|response| ui.key_pressed_on(&response, cpui::Key::Enter))
-                {
-                    ui.take_key(cpui::Key::Enter);
-                    send = true;
-                }
+                ui.take_key(cpui::Key::Enter);
+                send = true;
             }
-            let accent = ui.theme().accent;
-            let p = theme::palette(ui);
-            let response = ui
-                .column()
-                .w_fill()
-                .rounded_md()
-                .bg(p.inset_bg)
-                .bordered()
-                .focus_within(|s| s.border(1.5, accent))
-                .px(9)
-                .py(6)
-                .children(|ui| {
-                    ui.textarea(&mut s.follow_up)
-                        .unframed()
-                        .w_fill()
-                        .h(40)
-                        .placeholder(if translate {
-                            "翻译或追问…"
-                        } else {
-                            "继续提问…"
+        }
+        let metrics = ui.font_system().metrics(cpui::Font::ui(t.font_size));
+        let line = (metrics.ascent + metrics.descent).ceil();
+        let advance = (t.font_size * 1.5).max(line).round();
+        let max_height = advance * 4.0;
+        // Match the scroll extent, which includes a full advance for the last line.
+        let measured = if s.follow_up.is_empty() {
+            advance
+        } else {
+            previous
+                .and_then(|resp| ui.scroll_metrics(&resp))
+                .map(|m| m.extent)
+                .filter(|&e| e > 0.0)
+                .unwrap_or(advance)
+        };
+        let input_h = measured.clamp(advance, max_height);
+        let pad_top = ((32.0 - line) / 2.0).max(2.0).round();
+        let pad_bottom = (32.0 - pad_top - advance).max(2.0).round();
+        let last_width = ui.local("composer-width", || 0.0_f32);
+        let ((response, enabled), frame) = ui
+            .row()
+            .w_fill()
+            .min_h(42)
+            .pl(6)
+            .pr(6)
+            .py(5)
+            .gap(6)
+            .items_stretch()
+            .bg_surface()
+            .rounded(21)
+            .border(1., t.border)
+            .hover(|s| s.border(1., t.border_strong))
+            .focus_within(|s| s.border(1., t.accent))
+            .shadow_sm()
+            .children_with_response(|ui| {
+                ui.column().justify_start().children(|ui| {
+                    if ui
+                        .row()
+                        .size(32, 32)
+                        .center()
+                        .rounded_full()
+                        .hover(|s| s.bg(p.hover_bg))
+                        .active(|s| s.bg(p.active_bg))
+                        .children_with_response(|ui| {
+                            ui.icon(Paperclip)
+                                .size(16)
+                                .text_color(t.foreground.alpha(0.75));
                         })
-                        .response()
+                        .1
+                        .clicked()
+                        && !s.file_dialog_open
+                    {
+                        s.file_dialog_open = true;
+                        s.was_focused = false;
+                        s.pointer_seen = false;
+                        s.pointer_left_at = None;
+                        if s.pinned {
+                            ui.set_always_on_top(false);
+                        }
+                        ui.show_file_dialog(&picker, FileDialog::open_files().title("选择附件"));
+                    }
                 });
-            ui.local_mut("composer-response", || None, |last| *last = Some(response));
-            let enabled =
-                !running && (!s.follow_up.trim().is_empty() || !s.follow_up_attachments.is_empty());
-            send |= ui
-                .button("")
-                .icon(Send)
-                .icon_only()
-                .small()
-                .primary()
-                .disabled(!enabled)
-                .tooltip("Enter 发送 · Shift + Enter 换行")
-                .clicked();
-            if send && enabled {
-                s.submit(a, sink)
-            } else if translate && s.follow_up != old && s.follow_up_attachments.is_empty() {
-                s.suggest(a, sink, false)
-            }
-        });
+                let response = ui
+                    .column()
+                    .w_fill()
+                    .min_h(32)
+                    .pt(pad_top)
+                    .pb(pad_bottom)
+                    .children(|ui| {
+                        theme::blinking_caret(ui, ("result-follow-up", &s.session_id), |ui| {
+                            ui.textarea(&mut s.follow_up)
+                                .unframed()
+                                .w_fill()
+                                .h(input_h)
+                                .placeholder("继续追问或输入新指令...")
+                                .response()
+                        })
+                    });
+                let enabled = !running
+                    && (!s.follow_up.trim().is_empty() || !s.follow_up_attachments.is_empty());
+                ui.column().justify_end().children(|ui| {
+                    let button = ui.row().size(32, 32).center().rounded_full();
+                    let button = if enabled {
+                        button
+                            .bg(t.accent)
+                            .hover(|s| s.bg(t.accent_hover))
+                            .active(|s| s.bg(t.accent_active))
+                    } else {
+                        button.bg(t.accent.alpha(0.45))
+                    };
+                    send |= button
+                        .children_with_response(|ui| {
+                            ui.icon(Send).size(15).text_color(t.accent_foreground);
+                        })
+                        .1
+                        .clicked()
+                        && enabled;
+                });
+                (response, enabled)
+            });
+        if s.follow_up != old || (frame.rect().w - last_width).abs() > 0.5 {
+            ui.local_mut("composer-width", || 0.0_f32, |w| *w = frame.rect().w);
+            ui.request_repaint();
+        }
+        theme::focus_input(ui, &frame, &response);
+        ui.local_mut("composer-response", || None, |last| *last = Some(response));
+        if send && enabled {
+            s.submit(a, sink)
+        } else if translate && s.follow_up != old && s.follow_up_attachments.is_empty() {
+            s.suggest(a, sink, false)
+        }
     });
 }

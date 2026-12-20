@@ -68,10 +68,15 @@ pub struct PopperApp {
     pub settings_ui: ui::settings::SettingsUiState,
     pub settings_focus: Option<String>,
     pub settings_guidance: Option<String>,
+    pending_quit: bool,
     initial_launch_flags: Vec<DesktopEvent>,
     pub quick_ask: ui::quick_ask::QuickAskState,
 }
 impl PopperApp {
+    fn show_tray(s: &PublicSettings) -> bool {
+        s.background_enabled && s.tray_enabled
+    }
+
     pub fn new(
         settings: Arc<SettingsRepository>,
         actions: ActionService,
@@ -82,7 +87,10 @@ impl PopperApp {
     ) -> Result<Self, String> {
         let mut state = Self::build(settings, actions, sink, rx, desktop, initial_launch_flags)?;
         let trusted = SelectionMonitor::is_accessibility_trusted();
-        if state.public_settings.tray_enabled {
+        if !state.public_settings.background_enabled && state.initial_launch_flags.is_empty() {
+            state.initial_launch_flags.push(DesktopEvent::Settings);
+        }
+        if Self::show_tray(&state.public_settings) {
             state.desktop.set_tray_enabled(true, trusted, None)
         }
         state.diagnostics.trusted = trusted;
@@ -122,6 +130,7 @@ impl PopperApp {
             settings_ui: Default::default(),
             settings_focus: None,
             settings_guidance: None,
+            pending_quit: false,
             initial_launch_flags,
             quick_ask: Default::default(),
         };
@@ -162,9 +171,9 @@ impl PopperApp {
         app.open_window(w, opts.themes(light, dark))
     }
     pub fn refresh_settings(&mut self, next: PublicSettings, waker: Option<cpui::Waker>) {
-        if self.public_settings.tray_enabled != next.tray_enabled {
+        if Self::show_tray(&self.public_settings) != Self::show_tray(&next) {
             self.desktop
-                .set_tray_enabled(next.tray_enabled, self.diagnostics.trusted, waker);
+                .set_tray_enabled(Self::show_tray(&next), self.diagnostics.trusted, waker);
         }
         if self.public_settings.quick_ask_shortcut != next.quick_ask_shortcut {
             self.diagnostics.shortcut = self
@@ -193,7 +202,7 @@ impl PopperApp {
                     let (light, dark) = theme::themes(&self.public_settings);
                     ui.set_themes(light, dark);
                 }
-                self.settings_ui.status = "已保存".into();
+                self.settings_ui.status.clear();
                 true
             }
             Err(e) => {
@@ -444,7 +453,6 @@ impl PopperApp {
             ready.route.map(|r| (r.provider_id, r.model_id)).unzip();
         let mut state = ResultSessionState {
             last_known_size: size,
-            conversation: ready.conversation,
             selected_provider_id,
             selected_model_id,
             target_language: (action_id == "translate").then(|| {
@@ -467,6 +475,7 @@ impl PopperApp {
             snapshot: Some(ready.snapshot),
             ..Default::default()
         };
+        state.init_from_turns(ready.conversation);
         state.sync(&self.actions);
         self.result_sessions.push_back(state);
         ui.open_window(window_result(&id), options);
@@ -475,10 +484,16 @@ impl PopperApp {
 }
 impl App for PopperApp {
     fn close_requested(&mut self, window: Window) -> bool {
+        if window == window_quick_ask() {
+            self.quick_ask.file_dialog_open = false;
+        }
         if window == window_toolbar() {
             self.clear_toolbar();
         }
         if window == window_settings() {
+            if !self.public_settings.background_enabled {
+                self.pending_quit = true;
+            }
             self.settings_ui.close();
         }
         if let Some(index) = self
@@ -492,6 +507,10 @@ impl App for PopperApp {
         true
     }
     fn update(&mut self, app: &mut AppControl<'_>) {
+        if self.pending_quit {
+            app.quit();
+            return;
+        }
         if !self.actions_enabled && app.windows().contains(&window_toolbar()) {
             self.clear_toolbar();
             app.close_window(window_toolbar());
@@ -588,7 +607,7 @@ impl App for PopperApp {
                 UiEvent::SelectionMonitorError(e) => self.diagnostics.selection = e,
                 UiEvent::AccessibilityChanged(v) => {
                     self.diagnostics.trusted = v;
-                    if self.public_settings.tray_enabled {
+                    if Self::show_tray(&self.public_settings) {
                         self.desktop.set_tray_enabled(true, v, Some(app.waker()))
                     }
                     if v && self.selection_monitor.is_none() {
@@ -756,7 +775,7 @@ impl App for PopperApp {
                 if let Some(size) = update_result_window(ui, s, &self.public_settings) {
                     match self.settings.update_result_last_size(size) {
                         Ok(next) => self.public_settings.result.last_size = next.result.last_size,
-                        Err(e) => eprintln!("保存结果窗口尺寸失败 {e}"),
+                        Err(e) => eprintln!("保存动作浮窗尺寸失败 {e}"),
                     }
                 }
                 if ui::result::show(ui, s, &self.actions, &self.sink, &self.public_settings) {
@@ -786,14 +805,15 @@ fn update_result_window(
     settings: &PublicSettings,
 ) -> Option<WindowSize> {
     let now = Instant::now();
-    if s.pinned || settings.result.dismiss_mode != ResultDismissMode::PointerLeave {
+    let suppress_dismiss = s.pinned || s.file_dialog_open;
+    if suppress_dismiss || settings.result.dismiss_mode != ResultDismissMode::PointerLeave {
         s.pointer_seen = false;
         s.pointer_left_at = None;
     }
-    if s.pinned || settings.result.dismiss_mode != ResultDismissMode::Blur {
+    if suppress_dismiss || settings.result.dismiss_mode != ResultDismissMode::Blur {
         s.was_focused = false;
     }
-    if !s.pinned {
+    if !suppress_dismiss {
         match settings.result.dismiss_mode {
             ResultDismissMode::Blur => {
                 if ui.window_focused() {

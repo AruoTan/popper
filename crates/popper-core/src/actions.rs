@@ -70,7 +70,7 @@ impl From<SessionError> for ActionServiceError {
             SessionError::Ineligible => Self::Validation("当前结果尚不能继续操作".to_owned()),
             SessionError::InvalidInput => Self::Validation("动作会话参数无效".to_owned()),
             SessionError::CounterExhausted => {
-                Self::Validation("动作会话计数已耗尽，请关闭结果窗口后重试".to_owned())
+                Self::Validation("动作会话计数已耗尽，请关闭动作浮窗后重试".to_owned())
             }
         }
     }
@@ -196,13 +196,33 @@ struct ActionSessionContext {
     frozen_request: FrozenActionRequest,
     route: SessionRoute,
     last_messages: Vec<ChatMessage>,
+    regenerate_assistant_index: Option<usize>,
     committed_messages: Vec<ChatMessage>,
     /// System seed for Ask sessions (selection as untrusted context).
     ask_system: Option<String>,
 }
 
+fn assistant_position(messages: &[ChatMessage], index: usize) -> Option<usize> {
+    messages.iter().enumerate()
+        .filter(|(_, message)| message.role == ChatRole::Assistant)
+        .nth(index).map(|(pos, _)| pos)
+}
+
+impl ActionSessionContext {
+    fn finish_regeneration(&mut self, content: Option<String>) {
+        let Some(index) = self.regenerate_assistant_index.take() else { return };
+        if let (Some(content), Some(pos)) = (content, assistant_position(&self.committed_messages, index)) {
+            self.committed_messages[pos].content = content;
+        }
+        if let Some(last) = self.committed_messages.iter().rposition(|m| m.role == ChatRole::Assistant) {
+            self.last_messages = self.committed_messages[..last].to_vec();
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct RetryPreparationOptions {
+    assistant_index: Option<usize>,
     target_language: Option<TranslationLanguage>,
     provider_id: Option<String>,
     model_id: Option<String>,
@@ -255,6 +275,7 @@ struct PreparedSessionData {
     frozen_request: FrozenActionRequest,
     route: SessionRoute,
     last_messages: Vec<ChatMessage>,
+    regenerate_assistant_index: Option<usize>,
     committed_messages: Vec<ChatMessage>,
 }
 
@@ -537,7 +558,7 @@ impl ActionServiceState {
         &mut self,
         session_id: &str,
         request_id: String,
-        options: RetryPreparationOptions,
+        mut options: RetryPreparationOptions,
         action_started: tokio::time::Instant,
     ) -> Result<ActionReservation, SessionError> {
         let (request, route, last_messages, committed_messages) = {
@@ -556,7 +577,13 @@ impl ActionServiceState {
             (
                 context.frozen_request.clone(),
                 context.route.clone(),
-                context.last_messages.clone(),
+                match options.assistant_index.and_then(|index| assistant_position(&context.committed_messages, index)) {
+                    Some(pos) if pos > 0 => context.committed_messages[..pos].to_vec(),
+                    _ => {
+                        options.assistant_index = None;
+                        context.last_messages.clone()
+                    }
+                },
                 context.committed_messages.clone(),
             )
         };
@@ -599,18 +626,28 @@ impl ActionServiceState {
         attachments: Vec<crate::quick_ask::Attachment>,
         action_started: tokio::time::Instant,
     ) -> Result<ActionReservation, ActionServiceError> {
-        let (request, route, committed_messages, ask_system, recover_translation) = {
+        let (request, route, committed_messages, ask_system, recover_slot) = {
             let snapshot = self
                 .sessions
                 .authoritative_snapshot(session_id)
                 .ok_or(SessionError::Ended)?;
+            let recoverable_status = matches!(
+                snapshot.status,
+                ActionSnapshotStatus::Error | ActionSnapshotStatus::Cancelled
+            );
+            let has_committed_reply = |c: &ActionSessionContext| {
+                c.committed_messages.last().map(|m| m.role) == Some(ChatRole::Assistant)
+            };
+            let can_recover = |context: &ActionSessionContext| {
+                recoverable_status && (snapshot.action_id == "translate" || has_committed_reply(context))
+            };
             let context = self
                 .contexts
                 .get(session_id)
                 .filter(|context| {
                     context.session_generation == snapshot.session_generation
                         && (context.request_generation == snapshot.request_generation
-                            || (snapshot.action_id == "translate" && matches!(snapshot.status, ActionSnapshotStatus::Error | ActionSnapshotStatus::Cancelled)))
+                            || can_recover(context))
                 })
                 .ok_or(SessionError::Ended)?;
             crate::quick_ask::validate_attachments(
@@ -626,10 +663,10 @@ impl ActionServiceState {
                 context.route.clone(),
                 context.committed_messages.clone(),
                 context.ask_system.clone(),
-                snapshot.action_id == "translate" && matches!(snapshot.status, ActionSnapshotStatus::Error | ActionSnapshotStatus::Cancelled),
+                can_recover(context),
             )
         };
-        let reservation = if recover_translation {
+        let reservation = if recover_slot {
             self.sessions.reserve_retry(session_id, request_id)?
         } else {
             self.sessions.reserve_continue(session_id, request_id)?
@@ -657,7 +694,9 @@ impl ActionServiceState {
         if result == TransitionResult::Applied {
             // An OpenAI turn is absent from the native DSH Agent's history.
             // Switching back must bootstrap that updated conversation once.
-            if data.route.provider.kind != crate::models::ProviderKind::Dsh {
+            if data.route.provider.kind != crate::models::ProviderKind::Dsh
+                || data.regenerate_assistant_index.is_some()
+            {
                 self.dsh_conversations.remove(&ticket.session_id);
             }
             let ask_system = self
@@ -673,6 +712,7 @@ impl ActionServiceState {
                     frozen_request: data.frozen_request,
                     route: data.route,
                     last_messages: data.last_messages,
+                    regenerate_assistant_index: data.regenerate_assistant_index,
                     committed_messages: data.committed_messages,
                     ask_system,
                 },
@@ -688,12 +728,12 @@ impl ActionServiceState {
     ) -> Result<TerminalTransition, SessionError> {
         let completed = matches!(&terminal, TerminalKind::Completed);
         let transition = self.sessions.commit_terminal(ticket, terminal)?;
-        if transition.result == TransitionResult::Applied && completed {
-            let content = self
+        if transition.result == TransitionResult::Applied {
+            let content = completed.then(|| self
                 .sessions
                 .completed_content_for(ticket)
                 .expect("Applied Completed keeps its authoritative snapshot")
-                .to_owned();
+                .to_owned());
             let context = self
                 .contexts
                 .get_mut(&ticket.session_id)
@@ -702,9 +742,13 @@ impl ActionServiceState {
                         && context.request_generation == ticket.request_generation
                 })
                 .expect("Running network tickets have a matching installed context");
-            let mut committed = context.last_messages.clone();
-            committed.push(ChatMessage::assistant(content));
-            context.committed_messages = committed;
+            if context.regenerate_assistant_index.is_some() {
+                context.finish_regeneration(content);
+                self.dsh_conversations.remove(&ticket.session_id);
+            } else if let Some(content) = content {
+                context.committed_messages = context.last_messages.clone();
+                context.committed_messages.push(ChatMessage::assistant(content));
+            }
         }
         Ok(transition)
     }
@@ -863,6 +907,7 @@ impl ActionService {
                 frozen_request: FrozenActionRequest::from(&request),
                 route,
                 last_messages: Vec::new(),
+                regenerate_assistant_index: None,
                 committed_messages: Vec::new(),
                 ask_system: Some(ask_system),
             },
@@ -895,13 +940,38 @@ impl ActionService {
         provider_id: Option<String>,
         model_id: Option<String>,
     ) -> Result<String, ActionServiceError> {
-        self.retry_with_options_if_current(sink, session_id, target_language, provider_id, model_id, None)
+        self.retry_with_options_if_current(sink, session_id, target_language, provider_id, model_id, None, None)
+    }
+
+    pub fn retry_assistant_turn<S: ActionEventSink>(
+        &self, sink: &S, session_id: &str, assistant_index: usize,
+    ) -> Result<String, ActionServiceError> {
+        self.retry_with_options_if_current(sink, session_id, None, None, None, None, Some(assistant_index))
+    }
+
+    pub fn update_assistant_message(
+        &self, session_id: &str, assistant_index: usize, content: String,
+    ) -> bool {
+        let mut state = self.inner.state.lock();
+        let Some(snapshot) = state.sessions.authoritative_snapshot(session_id) else { return false };
+        let session_generation = snapshot.session_generation;
+        let Some(context) = state.contexts.get_mut(session_id).filter(|c| {
+            c.session_generation == session_generation
+        }) else { return false };
+        let Some(pos) = assistant_position(&context.committed_messages, assistant_index) else { return false };
+        if let Some(last) = assistant_position(&context.last_messages, assistant_index) {
+            context.last_messages[last].content = content.clone();
+        }
+        context.committed_messages[pos].content = content;
+        state.dsh_conversations.remove(session_id);
+        true
     }
 
     fn retry_with_options_if_current<S: ActionEventSink>(
         &self, sink: &S, session_id: &str,
         target_language: Option<TranslationLanguage>, provider_id: Option<String>, model_id: Option<String>,
         expected_request: Option<&str>,
+        assistant_index: Option<usize>,
     ) -> Result<String, ActionServiceError> {
         let action_started = tokio::time::Instant::now();
         match (&provider_id, &model_id) {
@@ -925,7 +995,7 @@ impl ActionService {
             if let Some(input) = state.translation_inputs.get(session_id) { input.cancellation.cancel(); }
             self.prepare_dictionary_ai(&mut state, &settings, session_id, provider_id.as_deref(), model_id.as_deref())?;
             state.reserve_retry(session_id, Uuid::new_v4().to_string(), RetryPreparationOptions {
-                target_language, provider_id, model_id,
+                target_language, provider_id, model_id, assistant_index,
             }, action_started)?
         };
         self.emit_dictionary(sink, session_id);
@@ -993,7 +1063,17 @@ impl ActionService {
         sink: &S,
         session_id: &str,
     ) -> Result<bool, ActionServiceError> {
-        let transition = self.inner.state.lock().sessions.cancel(session_id)?;
+        let transition = {
+            let mut state = self.inner.state.lock();
+            let transition = state.sessions.cancel(session_id)?;
+            if let Some(context) = state.contexts.get_mut(session_id)
+                .filter(|c| c.regenerate_assistant_index.is_some())
+            {
+                context.finish_regeneration(None);
+                state.dsh_conversations.remove(session_id);
+            }
+            transition
+        };
         let CancelTransition { cancellation } = transition;
         self.start_flusher_if_needed(sink, session_id);
         if let Some(cancellation) = cancellation {
@@ -2133,6 +2213,7 @@ fn resolve_request_config(
                     ChatMessage::system(prompt.system),
                     ChatMessage::instruction(prompt.user),
                 ],
+                regenerate_assistant_index: None,
                 committed_messages: Vec::new(),
             }
         }
@@ -2175,6 +2256,7 @@ fn resolve_request_config(
                 frozen_request: request,
                 route,
                 last_messages: messages,
+                regenerate_assistant_index: if replay { options.assistant_index } else { None },
                 committed_messages: if replay {
                     committed_messages.clone()
                 } else {
@@ -2209,6 +2291,7 @@ fn resolve_request_config(
                 frozen_request: request.clone(),
                 route,
                 last_messages,
+                regenerate_assistant_index: None,
                 committed_messages: committed_messages.clone(),
             }
         }
@@ -2913,6 +2996,7 @@ mod tests {
                     ChatMessage::system("system".to_owned()),
                     ChatMessage::user("source".to_owned()),
                 ],
+                regenerate_assistant_index: None,
                 committed_messages: Vec::new(),
             },
             api_key: "test-key".to_owned(),
@@ -2957,6 +3041,7 @@ mod tests {
                     ChatMessage::system("system".to_owned()),
                     ChatMessage::user("fixture source".to_owned()),
                 ],
+                regenerate_assistant_index: None,
                 committed_messages: Vec::new(),
             },
         }
@@ -3968,6 +4053,7 @@ mod tests {
                     frozen_request: FrozenActionRequest::from(&request),
                     route,
                     last_messages: Vec::new(),
+                    regenerate_assistant_index: None,
                     committed_messages: Vec::new(),
                     ask_system: Some(ask_system),
                 },
@@ -4345,6 +4431,7 @@ mod tests {
                 last_messages: vec![ChatMessage::user("Explain the previous answer".to_owned())],
                 committed_messages: Vec::new(),
                 options: RetryPreparationOptions {
+                    assistant_index: None,
                     target_language: None,
                     provider_id: Some("provider-two".to_owned()),
                     model_id: Some("model-two".to_owned()),

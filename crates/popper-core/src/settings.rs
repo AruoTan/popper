@@ -140,6 +140,9 @@ impl SettingsRepository {
 
     pub fn update(&self, update: SettingsUpdate) -> Result<PublicSettings, SettingsError> {
         self.transact_with_provider_cleanup(|settings| {
+            if let Some(value) = update.background_enabled {
+                settings.background_enabled = value;
+            }
             if let Some(value) = update.tray_enabled {
                 settings.tray_enabled = value;
             }

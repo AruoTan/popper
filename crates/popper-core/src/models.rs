@@ -158,9 +158,21 @@ pub enum FilterMode {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct FilteredApplication {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ApplicationFilterSettings {
     pub mode: FilterMode,
     pub applications: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub entries: Vec<FilteredApplication>,
 }
 
 impl Default for ApplicationFilterSettings {
@@ -168,6 +180,7 @@ impl Default for ApplicationFilterSettings {
         Self {
             mode: FilterMode::Default,
             applications: Vec::new(),
+            entries: Vec::new(),
         }
     }
 }
@@ -445,9 +458,10 @@ impl CaptureSettings {
     }
     pub fn validate(&self, quick_ask: &str) -> Result<(), String> {
         let canonical = |value: &str| { let mut parts: Vec<_> = value.split('+').collect(); parts.sort_unstable(); parts.join("+") };
-        let mut seen = HashSet::from([canonical(quick_ask)]);
-        for (index, shortcut) in self.shortcuts().into_iter().enumerate() {
-            if index > 0 && shortcut.is_empty() { continue; }
+        let mut seen = HashSet::new();
+        if !quick_ask.is_empty() { seen.insert(canonical(quick_ask)); }
+        for shortcut in self.shortcuts() {
+            if shortcut.is_empty() { continue; }
             if !crate::quick_ask::valid_shortcut(shortcut) { return Err("屏幕捕捉快捷键无效".into()); }
             if !seen.insert(canonical(shortcut)) { return Err("全局快捷键不能重复".into()); }
         }
@@ -459,6 +473,10 @@ impl CaptureSettings {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 pub fn default_quick_ask_shortcut() -> String {
     "Control+Shift+Space".to_owned()
 }
@@ -467,6 +485,8 @@ pub fn default_quick_ask_shortcut() -> String {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AppSettings {
     pub version: u8,
+    #[serde(default = "default_true")]
+    pub background_enabled: bool,
     pub tray_enabled: bool,
     pub quick_ask_shortcut: String,
     pub capture: CaptureSettings,
@@ -483,6 +503,8 @@ pub struct AppSettings {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PublicSettings {
     pub version: u8,
+    #[serde(default = "default_true")]
+    pub background_enabled: bool,
     pub tray_enabled: bool,
     pub quick_ask_shortcut: String,
     pub capture: CaptureSettings,
@@ -502,6 +524,7 @@ impl PublicSettings {
     {
         Self {
             version: SETTINGS_VERSION,
+            background_enabled: settings.background_enabled,
             tray_enabled: settings.tray_enabled,
             quick_ask_shortcut: settings.quick_ask_shortcut.clone(),
             capture: settings.capture.clone(),
@@ -535,6 +558,7 @@ impl PublicSettings {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SettingsUpdate {
+    pub background_enabled: Option<bool>,
     pub tray_enabled: Option<bool>,
     pub quick_ask_shortcut: Option<String>,
     pub capture: Option<CaptureSettings>,
@@ -811,6 +835,7 @@ impl Default for AppSettings {
         Self {
             version: SETTINGS_VERSION,
             locale: Locale::ZhCn,
+            background_enabled: true,
             tray_enabled: true,
             quick_ask_shortcut: default_quick_ask_shortcut(),
             capture: CaptureSettings::default(),
@@ -892,7 +917,7 @@ impl AppSettings {
         if self.version != SETTINGS_VERSION {
             return Err("设置文件版本不受当前应用支持".to_owned());
         }
-        if !crate::quick_ask::valid_shortcut(&self.quick_ask_shortcut) {
+        if !self.quick_ask_shortcut.is_empty() && !crate::quick_ask::valid_shortcut(&self.quick_ask_shortcut) {
             return Err("快捷提问快捷键无效，请使用修饰键与字母、数字、空格或功能键的组合".into());
         }
         self.capture.validate(&self.quick_ask_shortcut)?;
@@ -901,21 +926,45 @@ impl AppSettings {
         }
         validate_result_settings(&self.result)?;
 
-        if self.filter.applications.len() > 200 {
-            return Err("应用过滤名单最多包含 200 项".to_owned());
-        }
-        let mut applications = Vec::with_capacity(self.filter.applications.len());
-        let mut application_set = HashSet::new();
-        for item in self.filter.applications {
-            let item = item.trim().to_lowercase();
-            if item.is_empty() || item.len() > 512 {
-                return Err("应用过滤名单包含无效项目".to_owned());
+        if self.filter.entries.is_empty() {
+            if self.filter.applications.len() > 200 {
+                return Err("应用过滤名单最多包含 200 项".to_owned());
             }
-            if application_set.insert(item.clone()) {
-                applications.push(item);
+            let mut applications = Vec::with_capacity(self.filter.applications.len());
+            let mut application_set = HashSet::new();
+            for item in self.filter.applications {
+                let item = item.trim().to_lowercase();
+                if item.is_empty() || item.len() > 512 {
+                    return Err("应用过滤名单包含无效项目".to_owned());
+                }
+                if application_set.insert(item.clone()) {
+                    applications.push(item);
+                }
             }
+            self.filter.applications = applications;
+        } else {
+            if self.filter.entries.len() > 200 {
+                return Err("应用过滤名单最多包含 200 项".to_owned());
+            }
+            let mut seen = HashSet::new();
+            self.filter.applications.clear();
+            let mut entries = Vec::with_capacity(self.filter.entries.len());
+            for mut item in self.filter.entries {
+                item.id = item.id.trim().to_owned();
+                item.name = item.name.trim().to_owned();
+                if item.id.is_empty() || item.id.len() > 512 || item.name.len() > 512 {
+                    return Err("应用过滤名单包含无效项目".to_owned());
+                }
+                let key = item.id.to_lowercase();
+                if seen.insert(key.clone()) {
+                    if item.enabled {
+                        self.filter.applications.push(key);
+                    }
+                    entries.push(item);
+                }
+            }
+            self.filter.entries = entries;
         }
-        self.filter.applications = applications;
 
         if self.providers.len() > MAX_PROVIDERS {
             return Err(format!("最多只能配置 {MAX_PROVIDERS} 个 AI 服务商"));
@@ -1156,7 +1205,7 @@ mod tests {
         assert!(capture.validate(&default_quick_ask_shortcut()).is_err());
         capture.paste_shortcut.clear();
         capture.shortcut.clear();
-        assert!(capture.validate(&default_quick_ask_shortcut()).is_err());
+        assert!(capture.validate(&default_quick_ask_shortcut()).is_ok());
     }
 
     #[test]

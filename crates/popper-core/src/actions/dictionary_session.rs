@@ -290,6 +290,7 @@ impl ActionService {
                     None,
                     None,
                     Some(&reservation.ticket.request_id),
+                    None,
                 ) {
                     let mut state = service.inner.state.lock();
                     if let Some(d) = state.dictionaries.get_mut(&id) {
@@ -429,6 +430,7 @@ impl ActionService {
         state.contexts.insert(
             id.into(),
             ActionSessionContext {
+                regenerate_assistant_index: None,
                 session_generation: ticket.session_generation,
                 request_generation: ticket.request_generation,
                 frozen_request: data.frozen_request,

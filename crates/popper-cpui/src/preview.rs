@@ -6,7 +6,7 @@ use crate::{
     ui::{self, result::ResultSessionState, settings::SettingsSection, toolbar::ToolbarState},
 };
 use popper_core::{
-    actions::{ActionService, ChatRole, ConversationTurn},
+    actions::ActionService,
     dictionary::{DictionaryEntry, DictionarySnapshot, Example, WordForm},
     models::*,
     selection::SelectionEvent,
@@ -106,6 +106,30 @@ fn render(dir: &Path, path: &Path) -> Result<(), Error> {
         }
     }
     view.app.settings_ui.section = Actions;
+    let page = view.app.settings_ui.page;
+    let filter = std::mem::take(&mut view.app.public_settings.filter);
+    view.app.settings_ui.page = ui::settings::ActionPage::Filter;
+    view.app.public_settings.filter.mode = FilterMode::Blacklist;
+    view.app.public_settings.filter.entries = [
+        ("Photoshop.exe", "Adobe Photoshop"),
+        ("League of Legends.exe", "英雄联盟"),
+        ("WeChat.exe", "微信"),
+        ("Code.exe", "Visual Studio Code"),
+        ("Steam.exe", "Steam"),
+    ]
+    .into_iter()
+    .map(|(id, name)| FilteredApplication {
+        id: id.into(),
+        name: name.into(),
+        enabled: true,
+    })
+    .collect();
+    view.save(dir, "settings-filter", (1020, 960))?;
+    view.app.settings_ui.page = page;
+    view.app.public_settings.filter = filter;
+    view.app.settings_ui.recording_shortcut = Some(ui::settings::ShortcutTarget::QuickAsk);
+    view.save(dir, "settings-shortcut-recording", (1020, 680))?;
+    view.app.settings_ui.recording_shortcut = None;
     view.app.settings_ui.action = view
         .app
         .public_settings
@@ -208,6 +232,7 @@ impl View {
     }
 }
 fn ai() -> ResultSessionState {
+    use ui::result::{ReplyVersion, TranscriptItem};
     let content = r#"### 总能量
 **质能关系** $E = mc^2$，质量之和为 $\sum_{i=1}^n \alpha_i$。
 ```python
@@ -217,17 +242,32 @@ energy = sum(masses) * c**2
         action_id: "explain".into(),
         action_name: "解释".into(),
         source_text: "Mass and energy are equivalent.".into(),
-        conversation: [
-            (ChatRole::Assistant, "质量可以换算为静能。"),
-            (ChatRole::User, "多个物体的静能如何求和？"),
-        ]
-        .into_iter()
-        .map(|(role, text)| ConversationTurn {
-            role,
-            content: text.into(),
-            attachments: vec![],
-        })
-        .collect(),
+        transcript: vec![
+            TranscriptItem::Assistant {
+                versions: ["质量和能量等价。", "质量可以换算为静能。"]
+                    .map(|text| ReplyVersion {
+                        content: text.into(),
+                        ..Default::default()
+                    })
+                    .into(),
+                active: 1,
+            },
+            TranscriptItem::User {
+                content: "多个物体的静能如何求和？".into(),
+                attachments: vec![],
+            },
+            TranscriptItem::Assistant {
+                versions: vec![ReplyVersion {
+                    content: content.into(),
+                    thinking_duration: Some(std::time::Duration::from_millis(1800)),
+                    thinking_open: true,
+                    thinking_content: "分别计算各物体的静能。\n\n将各项相加，得到总静能。".into(),
+                    ..Default::default()
+                }],
+                active: 0,
+            },
+        ],
+        committed_request_id: Some("answer".into()),
         snapshot: Some(ActionSnapshot {
             session_id: "preview".into(),
             session_generation: SessionGeneration(1),
@@ -236,7 +276,7 @@ energy = sum(masses) * c**2
             action_id: "explain".into(),
             status: ActionSnapshotStatus::Completed,
             content: content.into(),
-            thinking_content: "分别计算各物体的静能，再求和。".into(),
+            thinking_content: "分别计算各物体的静能。\n\n将各项相加，得到总静能。".into(),
             last_sequence: EventSequence::FIRST,
             last_content_sequence: EventSequence::FIRST,
             content_scalar_count: content.chars().count() as u64,

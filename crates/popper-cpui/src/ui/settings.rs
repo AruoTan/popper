@@ -5,33 +5,40 @@ use cpui::{KeyCode, Ui};
 use popper_core::{action_sink::ActionEventSink, models::*, selection::SelectionMonitor};
 use std::time::Instant;
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum ShortcutTarget {
+    QuickAsk,
+    Capture,
+    Paste,
+}
+
 #[derive(Default)]
 pub struct SettingsUiState {
     pub(crate) section: SettingsSection,
-    page: ActionPage,
+    pub(crate) page: ActionPage,
     search: String,
     action_search: String,
     auto_start: Option<bool>,
-    screen_edit: Option<bool>,
+    pub(crate) recording_shortcut: Option<ShortcutTarget>,
     capture: Option<CaptureSettings>,
     confirm: Option<String>,
     pub status: String,
-    shortcut: Option<String>,
-    recording: bool,
     pub(crate) provider: ProviderForm,
     pub(crate) action: Option<ActionDefinition>,
-    application: String,
+    filter_search: String,
+    filter_app_id: String,
+    filter_app_name: String,
     token: String,
     eudic: Option<bool>,
 }
 impl SettingsUiState {
     pub fn close(&mut self) {
         self.provider = ProviderForm::default();
-        self.shortcut = None;
+        self.recording_shortcut = None;
         self.auto_start = None;
-        self.screen_edit = None;
         self.token.clear();
-        self.recording = false;
+        self.filter_app_id.clear();
+        self.filter_app_name.clear();
         self.confirm = None;
         self.action = None;
     }
@@ -45,7 +52,7 @@ pub(crate) enum SettingsSection {
     Language,
 }
 #[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
-enum ActionPage {
+pub(crate) enum ActionPage {
     #[default]
     Actions,
     Result,
@@ -80,12 +87,23 @@ fn heading(ui: &mut Ui<'_>, title: &str, detail: &str) {
     });
 }
 pub fn show(ui: &mut Ui<'_>, a: &mut PopperApp) {
+    let t = ui.theme();
+    ui.with_theme(
+        cpui::Theme {
+            ring: t.accent.alpha(0.0),
+            ..t
+        },
+        |ui| settings_content(ui, a),
+    );
+}
+fn settings_content(ui: &mut Ui<'_>, a: &mut PopperApp) {
     use SettingsSection::*;
     let p = theme::palette(ui);
     let t = ui.theme();
     if let Some(f) = a.settings_focus.take() {
         a.settings_ui.close();
         ui.close_dialog("add-provider");
+        ui.close_dialog("add-filter-app");
         ui.close_dialog("delete-provider");
         ui.close_dialog("about-popper");
         a.settings_ui.search.clear();
@@ -119,25 +137,32 @@ pub fn show(ui: &mut Ui<'_>, a: &mut PopperApp) {
             ui.vertical_separator();
             ui.row().w_fill().px(20).gap(10).children(|ui| {
                 ui.spacer();
-                ui.row()
+                let (input, frame) = ui
+                    .row()
                     .w(216)
+                    .h(t.control_height)
                     .px(8)
                     .gap(5)
+                    .items_center()
                     .bg_muted()
                     .rounded_md()
-                    .children(|ui| {
+                    .border(1., t.muted)
+                    .hover(|s| s.border(1., t.border_strong))
+                    .focus_within(|s| s.border(1., t.accent))
+                    .children_with_response(|ui| {
                         ui.icon(IconName::Search)
                             .size(15)
                             .text_color(t.muted_foreground);
-                        let mut search_theme = t;
-                        search_theme.surface = t.muted;
-                        search_theme.border = t.muted;
-                        ui.with_theme(search_theme, |ui| {
+
+                        theme::blinking_caret(ui, "settings-search", |ui| {
                             ui.text_input(&mut a.settings_ui.search)
                                 .w_fill()
-                                .placeholder("搜索设置...");
-                        });
+                                .unframed()
+                                .placeholder("搜索设置...")
+                                .response()
+                        })
                     });
+                theme::focus_input(ui, &frame, &input);
                 if ui
                     .button("关于 Popper")
                     .icon(IconName::Help)
@@ -235,19 +260,8 @@ pub fn show(ui: &mut Ui<'_>, a: &mut PopperApp) {
                                 .gap(8)
                                 .bg_muted()
                                 .children(|ui| {
-                                    if guidance || msg.ends_with("请求中…") {
+                                    if guidance {
                                         theme::pill(ui, "提示", Accent);
-                                    } else if [
-                                        "已保存",
-                                        "连接成功",
-                                        "已同步",
-                                        "DSH ·",
-                                        "选区监听运行正常",
-                                    ]
-                                    .iter()
-                                    .any(|p| msg.starts_with(p))
-                                    {
-                                        theme::pill(ui, "成功", Success);
                                     } else {
                                         theme::pill(ui, "错误", Danger);
                                     }
@@ -340,8 +354,14 @@ fn search_results(ui: &mut Ui<'_>, s: &mut SettingsUiState, width: f32) {
                 ActionPage::Actions,
             ),
             (
-                "系统托盘",
-                "system tray 后台静默运行",
+                "后台静默运行",
+                "background 关闭主窗口时保持在后台运行",
+                General,
+                ActionPage::Actions,
+            ),
+            (
+                "显示托盘图标",
+                "system tray icon 系统托盘 Popper",
                 General,
                 ActionPage::Actions,
             ),
@@ -370,7 +390,12 @@ fn search_results(ui: &mut Ui<'_>, s: &mut SettingsUiState, width: f32) {
                 Actions,
                 ActionPage::Actions,
             ),
-            ("结果窗口", "result window", Actions, ActionPage::Result),
+            (
+                "动作浮窗",
+                "result window action popup",
+                Actions,
+                ActionPage::Result,
+            ),
             (
                 "应用过滤",
                 "app filter application",
@@ -396,14 +421,14 @@ fn search_results(ui: &mut Ui<'_>, s: &mut SettingsUiState, width: f32) {
                 ActionPage::Actions,
             ),
             (
-                "截图快捷键",
-                "screenshot capture shortcut hotkey",
+                "截图",
+                "screenshot capture shortcut hotkey 快捷键 启动屏幕区域截图",
                 Screen,
                 ActionPage::Actions,
             ),
             (
-                "贴图快捷键",
-                "pin paste shortcut hotkey",
+                "贴图",
+                "pin paste shortcut hotkey 快捷键 将剪切板首张图片贴在屏幕上",
                 Screen,
                 ActionPage::Actions,
             ),
@@ -451,22 +476,6 @@ fn danger_link(ui: &mut Ui<'_>, text: &str, icon: IconName) -> bool {
 fn link(ui: &mut Ui<'_>, text: &str) -> bool {
     ui.button(text).link().small().clicked()
 }
-fn kbd(ui: &mut Ui<'_>, text: &str) {
-    let text = if text.trim().is_empty() {
-        "未设置"
-    } else {
-        text
-    };
-    ui.row()
-        .bg_surface()
-        .bordered()
-        .rounded(7)
-        .px(9)
-        .py(4)
-        .children(|ui| {
-            ui.text(text.replace('+', " + ")).text_sm().font_medium();
-        });
-}
 fn system(ui: &mut Ui<'_>, a: &mut PopperApp) {
     ui.column().w_fill().gap(0).children(|ui| {
         ui.column().w_fill().pb(10).children(|ui| {
@@ -499,25 +508,42 @@ fn system(ui: &mut Ui<'_>, a: &mut PopperApp) {
             match platform::set_auto_start_enabled(auto_start) {
                 Ok(()) => {
                     a.settings_ui.auto_start = Some(auto_start);
-                    a.settings_ui.status = "已保存".into();
+                    a.settings_ui.status.clear();
                 }
                 Err(err) => a.settings_ui.status = err,
             }
         }
         ui.separator();
-        let mut tray = a.public_settings.tray_enabled;
+        let mut background = a.public_settings.background_enabled;
         ui.row().w_fill().py(12).children(|ui| {
-            label(ui, "后台静默运行", "关闭主窗口时保持在系统托盘运行");
-            ui.switch(&mut tray, "");
+            label(ui, "后台静默运行", "关闭主窗口时保持在后台运行");
+            ui.switch(&mut background, "");
         });
-        if tray != a.public_settings.tray_enabled {
+        if background != a.public_settings.background_enabled {
             a.apply_settings_update(
                 ui,
                 SettingsUpdate {
-                    tray_enabled: Some(tray),
+                    background_enabled: Some(background),
                     ..Default::default()
                 },
             );
+        }
+        if a.public_settings.background_enabled {
+            ui.separator();
+            let mut tray = a.public_settings.tray_enabled;
+            ui.row().w_fill().py(12).children(|ui| {
+                label(ui, "显示托盘图标", "在系统托盘区域显示 Popper 图标");
+                ui.switch(&mut tray, "");
+            });
+            if tray != a.public_settings.tray_enabled {
+                a.apply_settings_update(
+                    ui,
+                    SettingsUpdate {
+                        tray_enabled: Some(tray),
+                        ..Default::default()
+                    },
+                );
+            }
         }
     });
 }
@@ -559,101 +585,169 @@ fn record(s: cpui::Shortcut) -> String {
     out
 }
 
-fn shortcut(ui: &mut Ui<'_>, a: &mut PopperApp) {
-    if a.settings_ui.shortcut.is_none() {
+fn format_shortcut(value: &str) -> String {
+    value
+        .split('+')
+        .map(|part| {
+            part.strip_prefix("Key")
+                .or_else(|| part.strip_prefix("Digit"))
+                .unwrap_or(part)
+        })
+        .collect::<Vec<_>>()
+        .join(" + ")
+}
+
+fn shortcut_field(
+    ui: &mut Ui<'_>,
+    label: &str,
+    target: ShortcutTarget,
+    recording: &mut Option<ShortcutTarget>,
+    value: &mut String,
+    status: &mut String,
+) -> bool {
+    use cpui::{Color, Key, Rect};
+    if *recording != Some(target) {
         let t = ui.theme();
-        ui.row()
+        let key = ("shortcut-hover", target);
+        let was_hovered = ui.local(key, || false);
+        let border = if was_hovered {
+            t.border_strong
+        } else {
+            t.border
+        };
+        let (_, response) = outlined_box(ui, label, t.radius, border, |ui| {
+            ui.row()
+                .w_fill()
+                .h(t.control_height)
+                .px(12)
+                .gap(8)
+                .items_center()
+                .bg_surface()
+                .rounded(t.radius)
+                .children_with_response(|ui| {
+                    if value.is_empty() {
+                        ui.text("未设置").muted().w_fill().truncate();
+                    } else {
+                        ui.text(format_shortcut(value)).w_fill().truncate();
+                    }
+                    ui.icon(IconName::Edit)
+                        .size(14)
+                        .text_color(t.muted_foreground);
+                })
+        });
+        if response.hovered() != was_hovered {
+            ui.local_mut(key, || false, |v| *v = response.hovered());
+            ui.request_repaint();
+        }
+        if response.clicked() {
+            *recording = Some(target);
+            status.clear();
+        }
+
+        return false;
+    }
+    let t = ui.theme();
+    let rec_bg = t
+        .surface
+        .mix(t.accent, if t.is_dark() { 0.14 } else { 0.08 });
+    outlined_box(ui, label, t.radius, t.accent, |ui| {
+        let mut closed_by_btn = false;
+        let (_, box_resp) = ui
+            .row()
             .w_fill()
             .h(t.control_height)
             .px(12)
             .gap(8)
             .items_center()
-            .bg_surface()
-            .bordered()
+            .bg(rec_bg)
             .rounded(t.radius)
-            .children(|ui| {
-                let text = &a.public_settings.quick_ask_shortcut;
-                ui.text(if text.is_empty() {
-                    "未设置".to_owned()
-                } else {
-                    text.replace('+', " + ")
-                })
-                .truncate();
-                ui.spacer();
-                if ui
-                    .button("修改")
-                    .tooltip("修改")
-                    .icon(IconName::Edit)
-                    .icon_only()
-                    .small()
-                    .ghost()
-                    .clicked()
-                {
-                    a.settings_ui.shortcut = Some(a.public_settings.quick_ask_shortcut.clone());
-                }
+            .children_with_response(|ui| {
+                ui.canvas(14, 14).paint(|p| {
+                    let red = Color::hex(0xef4444);
+                    p.rounded(Rect::new(1., 1., 12., 12.), 6., red.alpha(0.24));
+                    p.rounded(Rect::new(4., 4., 6., 6.), 3., red);
+                });
+                ui.text("请按下快捷键组合... (按 Esc 置空)")
+                    .text_sm()
+                    .w_fill()
+                    .truncate();
+                let hover = theme::palette(ui).hover_bg;
+                let (_, close) = ui
+                    .row()
+                    .p(3)
+                    .rounded(4)
+                    .hover(|s| s.bg(hover))
+                    .children_with_response(|ui| {
+                        ui.icon(IconName::Close)
+                            .size(14)
+                            .text_color(t.muted_foreground);
+                    });
+                closed_by_btn = close.clicked();
             });
-        if let Some(err) = &a.diagnostics.shortcut {
-            ui.text(err).text_sm().w_fill();
-        }
-        return;
-    }
-    if a.settings_ui.recording {
-        theme::pill(ui, "请按下组合键…", Warning);
-    }
-    let st = &mut a.settings_ui;
-    let input = st
-        .shortcut
-        .get_or_insert_with(|| a.public_settings.quick_ask_shortcut.clone());
-    let mut save = false;
-    if st.recording
-        && let Some(key) = ui.input().shortcuts.first()
-    {
-        st.recording = false;
-        *input = record(*key);
-        save = true;
-    }
-    ui.row().w_fill().gap(6).children(|ui| {
-        ui.text_input(input).w_fill();
-    });
-    ui.row().gap(4).children(|ui| {
-        if ui
-            .button(if st.recording {
-                "取消录制"
-            } else {
-                "录制"
-            })
-            .clicked()
+        let rect = box_resp.rect();
+        if closed_by_btn
+            || (ui.input().pressed
+                && rect.w > 0.
+                && ui.pointer().is_some_and(|(x, y)| !rect.contains(x, y)))
         {
-            st.recording = !st.recording;
-        }
-        if ui.button("保存").clicked() {
-            save = true;
-        }
-        if ui.button("恢复默认").small().clicked() {
-            *input = default_quick_ask_shortcut();
-            save = true;
+            *recording = None;
+            status.clear();
         }
     });
-    if link(ui, "取消") {
-        st.shortcut = None;
-        st.recording = false;
-        return;
+    if *recording != Some(target) {
+        return false;
     }
-    if save {
-        let value = input.clone();
-        if popper_core::quick_ask::valid_shortcut(&value) {
-            st.shortcut = None;
-            st.recording = false;
-            a.apply_settings_update(
-                ui,
-                SettingsUpdate {
-                    quick_ask_shortcut: Some(value),
-                    ..Default::default()
-                },
-            );
-        } else {
-            a.settings_ui.status = "无效组合键，请使用 Control+Shift+Space 等格式".into();
+    let escape = ui
+        .input()
+        .shortcuts
+        .iter()
+        .find(|s| s.key == KeyCode::Named(Key::Escape));
+    let clear = match escape {
+        Some(s) => s.mods == Default::default(),
+        None => ui.take_key(Key::Escape),
+    };
+    let next = if clear {
+        String::new()
+    } else if let Some(key) = ui.input().shortcuts.first().copied() {
+        let next = record(key);
+        if !popper_core::quick_ask::valid_shortcut(&next) {
+            *status = "请使用修饰键与按键组合，或按 F1–F12".into();
+            return false;
         }
+        next
+    } else {
+        return false;
+    };
+    *recording = None;
+    status.clear();
+    if *value == next {
+        return false;
+    }
+    *value = next;
+    true
+}
+
+fn shortcut(ui: &mut Ui<'_>, a: &mut PopperApp) {
+    let mut value = a.public_settings.quick_ask_shortcut.clone();
+    let st = &mut a.settings_ui;
+    if shortcut_field(
+        ui,
+        "快捷键",
+        ShortcutTarget::QuickAsk,
+        &mut st.recording_shortcut,
+        &mut value,
+        &mut st.status,
+    ) {
+        a.apply_settings_update(
+            ui,
+            SettingsUpdate {
+                quick_ask_shortcut: Some(value),
+                ..Default::default()
+            },
+        );
+    }
+    if let Some(err) = &a.diagnostics.shortcut {
+        ui.text(err).text_sm().w_fill();
     }
 }
 fn result(ui: &mut Ui<'_>, a: &mut PopperApp) {
@@ -661,7 +755,7 @@ fn result(ui: &mut Ui<'_>, a: &mut PopperApp) {
     setting(
         ui,
         "默认置顶",
-        "新结果窗口保持在其他窗口上方",
+        "新动作浮窗保持在其他窗口上方",
         |ui| {
             ui.switch(&mut r.default_pinned, "");
         },
@@ -670,7 +764,7 @@ fn result(ui: &mut Ui<'_>, a: &mut PopperApp) {
     setting(
         ui,
         "窗口关闭方式",
-        "选择何时隐藏结果窗口",
+        "选择何时隐藏动作浮窗",
         |ui| {
             use ResultDismissMode::*;
             ui.select(
@@ -751,27 +845,31 @@ fn screen(ui: &mut Ui<'_>, a: &mut PopperApp) {
         .capture
         .get_or_insert_with(|| a.public_settings.capture.clone());
     card(ui, |ui| {
-        for (paste, title, detail, input) in [
-            (false, "截图快捷键", "启动屏幕区域截图", &mut c.shortcut),
+        for (target, title, detail, input) in [
             (
-                true,
-                "贴图快捷键",
-                "将截图作为悬浮窗贴在屏幕上",
+                ShortcutTarget::Capture,
+                "截图",
+                "启动屏幕区域截图",
+                &mut c.shortcut,
+            ),
+            (
+                ShortcutTarget::Paste,
+                "贴图",
+                "将剪切板首张图片贴在屏幕上",
                 &mut c.paste_shortcut,
             ),
         ] {
             setting(ui, title, detail, |ui| {
-                if st.screen_edit == Some(paste) {
-                    ui.text_input(input).w(180);
-                    if link(ui, "完成") {
-                        st.screen_edit = None;
-                    }
-                } else {
-                    kbd(ui, input);
-                    if link(ui, "修改") {
-                        st.screen_edit = Some(paste);
-                    }
-                }
+                ui.column().w(284).children(|ui| {
+                    shortcut_field(
+                        ui,
+                        "快捷键",
+                        target,
+                        &mut st.recording_shortcut,
+                        input,
+                        &mut st.status,
+                    );
+                });
             });
             ui.separator();
         }
@@ -803,7 +901,9 @@ fn screen(ui: &mut Ui<'_>, a: &mut PopperApp) {
                             .rounded_full()
                             .bg(color)
                             .children(|_| {});
-                        ui.text_input(&mut c.color).w(100);
+                        theme::framed_input(ui, "highlight-color", Some(100.), |ui| {
+                            ui.text_input(&mut c.color).unframed().w_fill().response()
+                        });
                     });
                 if ui
                     .button("切换预设颜色")
@@ -843,9 +943,11 @@ fn screen(ui: &mut Ui<'_>, a: &mut PopperApp) {
         capture: Some(c.clone()),
         ..Default::default()
     };
+    if reset || save {
+        st.recording_shortcut = None;
+    }
     if reset || (save && a.apply_settings_update(ui, update)) {
         a.settings_ui.capture = None;
-        a.settings_ui.screen_edit = None;
     }
 }
 fn translate(ui: &mut Ui<'_>, a: &mut PopperApp) {
@@ -943,10 +1045,14 @@ fn translate(ui: &mut Ui<'_>, a: &mut PopperApp) {
             });
             ui.text("Authorization Token").font_medium();
             let (save, clear) = ui.row().w_fill().gap(8).children(|ui| {
-                ui.text_input(&mut st.token)
-                    .password()
-                    .placeholder("Authorization Token")
-                    .w_fill();
+                theme::framed_input(ui, "eudic-token", None, |ui| {
+                    ui.text_input(&mut st.token)
+                        .password()
+                        .placeholder("Authorization Token")
+                        .unframed()
+                        .w_fill()
+                        .response()
+                });
                 (
                     capsule_button(ui, "保存授权", true),
                     capsule_button(ui, "清除授权", false),
@@ -966,70 +1072,330 @@ fn translate(ui: &mut Ui<'_>, a: &mut PopperApp) {
         });
     });
 }
-fn chips<T>(ui: &mut Ui<'_>, items: &mut Vec<T>, name: impl Fn(&T) -> &str) {
-    ui.flow().w_fill().gap(6).children(|ui| {
-        let p = theme::palette(ui);
-        items.retain(|item| {
-            ui.row()
-                .bg(p.inset_bg)
-                .bordered()
-                .hover(|s| s.bg(p.accent_soft).border(1., p.accent_border))
-                .rounded_full()
-                .px(8)
-                .gap(4)
-                .children(|ui| {
-                    ui.text(name(item)).text_sm();
-                    !danger_link(ui, "", IconName::Close)
-                })
+fn app_stem(id: &str) -> &str {
+    id.rsplit_once('.')
+        .filter(|(stem, ext)| {
+            !stem.is_empty() && (ext.eq_ignore_ascii_case("exe") || ext.eq_ignore_ascii_case("app"))
+        })
+        .map_or(id, |(stem, _)| stem)
+}
+
+fn filter_row(ui: &mut Ui<'_>, item: &mut FilteredApplication) -> (bool, bool) {
+    let t = ui.theme();
+    let p = theme::palette(ui);
+    let stem = app_stem(&item.id);
+    let subtitle = if !item.name.is_empty() {
+        &item.name
+    } else if stem != item.id {
+        stem
+    } else {
+        "应用程序"
+    };
+    let badge = if stem.eq_ignore_ascii_case("photoshop") {
+        "Ps".to_owned()
+    } else if stem.contains(' ') {
+        stem.split_whitespace()
+            .filter(|w| !w.eq_ignore_ascii_case("of"))
+            .filter_map(|w| w.chars().next())
+            .take(2)
+            .collect()
+    } else {
+        stem.chars().take(2).collect()
+    };
+    ui.column().gap(0).w_fill().children(|ui| {
+        ui.separator();
+        ui.row()
+            .w_fill()
+            .gap(10)
+            .px(14)
+            .py(11)
+            .items_center()
+            .hover(|s| s.bg(p.hover_bg))
+            .children(|ui| {
+                ui.icon(IconName::GripVertical)
+                    .text_color(t.muted_foreground);
+                ui.row()
+                    .w(28)
+                    .h(28)
+                    .rounded(7)
+                    .items_center()
+                    .justify_center()
+                    .bg(t.foreground.alpha(if item.enabled { 0.9 } else { 0.45 }))
+                    .children(|ui| {
+                        ui.text(badge)
+                            .text_sm()
+                            .font_semibold()
+                            .text_color(t.surface);
+                    });
+                ui.column().w_fill().gap(2).children(|ui| {
+                    ui.text(&item.id).font_semibold().w_fill().truncate();
+                    ui.text(subtitle).muted().text_sm().w_fill().truncate();
+                });
+                let changed = ui.switch(&mut item.enabled, "").changed();
+                let delete = ui
+                    .button("删除")
+                    .tooltip("删除")
+                    .icon(IconName::Trash)
+                    .icon_only()
+                    .small()
+                    .ghost()
+                    .clicked();
+                (changed, delete)
+            })
+    })
+}
+
+fn filter_dialog(
+    ui: &mut Ui<'_>,
+    state: &mut SettingsUiState,
+    entries: &mut Vec<FilteredApplication>,
+) -> bool {
+    let mut added = false;
+    ui.dialog("add-filter-app").children(|ui| {
+        if let Some(paths) = ui.file_dialog_result("filter-app-picker")
+            && let Some(file) = paths.first().and_then(|p| p.file_name())
+        {
+            state.filter_app_id = file.to_string_lossy().into_owned();
+            if state.filter_app_name.trim().is_empty() {
+                state.filter_app_name = app_stem(&state.filter_app_id).into();
+            }
+        }
+        ui.column().w_fill().gap(14).children(|ui| {
+            ui.row().w_fill().gap(8).items_end().children(|ui| {
+                outlined_input(
+                    ui,
+                    "filter-app-id",
+                    "进程名或应用标识",
+                    &mut state.filter_app_id,
+                    "例如: Photoshop.exe",
+                    false,
+                );
+                if ui.button("浏览…").outline().clicked() {
+                    ui.show_file_dialog(
+                        "filter-app-picker",
+                        cpui::FileDialog::open_files().title("选择应用程序"),
+                    );
+                }
+            });
+            outlined_input(
+                ui,
+                "filter-app-name",
+                "显示名称（可选）",
+                &mut state.filter_app_name,
+                "例如: Adobe Photoshop",
+                false,
+            );
+            if !state.status.is_empty() {
+                let t = ui.theme();
+                ui.text(&state.status).text_color(t.danger);
+            }
+            ui.row().w_fill().gap(8).children(|ui| {
+                ui.spacer();
+                if ui.button("取消").ghost().clicked() {
+                    ui.close_dialog("add-filter-app");
+                    state.status.clear();
+                }
+                if capsule_button(ui, "添加", true) {
+                    let id = state.filter_app_id.trim();
+                    let key = id.to_lowercase();
+                    if id.is_empty() {
+                        state.status = "请输入进程名或应用标识".into();
+                    } else if entries.iter().any(|v| v.id.to_lowercase() == key) {
+                        state.status = "该应用已在列表中".into();
+                    } else {
+                        entries.push(FilteredApplication {
+                            id: id.into(),
+                            name: state.filter_app_name.trim().into(),
+                            enabled: true,
+                        });
+                        added = true;
+                    }
+                }
+            });
         });
     });
+    added
 }
-fn filter(ui: &mut Ui<'_>, a: &mut PopperApp) {
-    let mut f = a.public_settings.filter.clone();
-    ui.text("决定哪些应用可以触发划词工具栏。").muted();
-    ui.select(
-        &mut f.mode,
-        &[
-            (FilterMode::Default, "默认"),
-            (FilterMode::Whitelist, "仅允许列表中的应用"),
-            (FilterMode::Blacklist, "排除列表中的应用"),
-        ],
-    );
 
-    chips(ui, &mut f.applications, |v| v);
-    let input = &mut a.settings_ui.application;
-    let inset = theme::palette(ui).inset_bg;
-    let add = ui
-        .row()
-        .bg(inset)
-        .rounded_md()
-        .p(6)
-        .w_fill()
-        .gap(8)
-        .children(|ui| {
-            ui.text_input(input)
-                .placeholder("应用标识或进程名")
-                .w_fill();
-            ui.button("添加")
-                .icon(IconName::Plus)
-                .primary()
-                .disabled(input.trim().is_empty())
-                .clicked()
-        });
-    if add {
-        f.applications.push(input.trim().into());
+fn filter(ui: &mut Ui<'_>, a: &mut PopperApp) {
+    let t = ui.theme();
+    let p = theme::palette(ui);
+    let mut f = a.public_settings.filter.clone();
+    if f.entries.is_empty() {
+        f.entries = f
+            .applications
+            .iter()
+            .map(|id| FilteredApplication {
+                id: id.clone(),
+                name: String::new(),
+                enabled: true,
+            })
+            .collect();
     }
-    if f != a.public_settings.filter
-        && a.apply_settings_update(
+    let mut changed = false;
+    ui.column().w_fill().gap(10).children(|ui| {
+        ui.text("应用过滤").font_semibold();
+        card(ui, |ui| {
+            ui.row().w_fill().px(16).py(10).children(|ui| {
+                ui.text("过滤模式").font_semibold();
+            });
+            ui.separator();
+            ui.column().w_fill().p(14).children(|ui| {
+                ui.row()
+                    .w_fill()
+                    .bg_surface()
+                    .bordered()
+                    .rounded(10)
+                    .gap(0)
+                    .children(|ui| {
+                        let active_bg = if t.is_dark() {
+                            cpui::Color::hex(0x4a90ff).alpha(0.22)
+                        } else {
+                            cpui::Color::hex(0xe3effe)
+                        };
+                        for (mode, label) in [
+                            (FilterMode::Blacklist, "黑名单模式：在以下应用中禁用"),
+                            (FilterMode::Whitelist, "白名单模式：仅在以下应用中启用"),
+                        ] {
+                            if mode == FilterMode::Whitelist {
+                                ui.vertical_separator();
+                            }
+                            let selected = (mode == FilterMode::Whitelist)
+                                == (f.mode == FilterMode::Whitelist);
+                            let tab = ui.row().w_fill().justify_center().py(9).rounded(9);
+                            let tab = if selected {
+                                tab.bg(active_bg)
+                            } else {
+                                tab.hover(|s| s.bg(p.hover_bg))
+                            };
+                            let (_, response) = tab.children_with_response(|ui| {
+                                if selected {
+                                    ui.text(label).text_sm().font_medium().text_color(t.accent);
+                                } else {
+                                    ui.text(label).text_sm().text_color(t.muted_foreground);
+                                }
+                            });
+                            if response.clicked() && f.mode != mode {
+                                f.mode = mode;
+                                changed = true;
+                            }
+                        }
+                    });
+            });
+        });
+        card(ui, |ui| {
+            ui.row()
+                .w_fill()
+                .px(16)
+                .py(10)
+                .gap(8)
+                .items_center()
+                .children(|ui| {
+                    let active = ui.local("filter-focused", || false);
+                    let (input, frame) = config_box(
+                        ui.row()
+                            .w(220)
+                            .h(t.control_height)
+                            .px(10)
+                            .gap(6)
+                            .items_center()
+                            .bg_surface()
+                            .rounded(t.radius),
+                        t,
+                        active,
+                    )
+                    .children_with_response(|ui| {
+                        ui.icon(IconName::Search)
+                            .size(15.)
+                            .text_color(t.muted_foreground);
+                        theme::blinking_caret(ui, "filter-search", |ui| {
+                            ui.text_input(&mut a.settings_ui.filter_search)
+                                .unframed()
+                                .placeholder("搜索已过滤应用...")
+                                .w_fill()
+                                .response()
+                        })
+                    });
+                    theme::focus_input(ui, &frame, &input);
+                    let focused = input.focused();
+                    if active != focused {
+                        ui.local_mut("filter-focused", || false, |v| *v = focused);
+                        ui.request_repaint();
+                    }
+                    ui.spacer();
+                    if ui.button("添加应用").outline().clicked() {
+                        a.settings_ui.filter_app_id.clear();
+                        a.settings_ui.filter_app_name.clear();
+                        a.settings_ui.status.clear();
+                        ui.open_dialog("add-filter-app");
+                    }
+                });
+            let query = a.settings_ui.filter_search.trim().to_lowercase();
+            let slots: Vec<_> = f
+                .entries
+                .iter()
+                .enumerate()
+                .filter_map(|(i, v)| {
+                    (v.id.to_lowercase().contains(&query) || v.name.to_lowercase().contains(&query))
+                        .then_some(i)
+                })
+                .collect();
+            if slots.is_empty() {
+                ui.separator();
+                ui.row().w_fill().justify_center().py(24).children(|ui| {
+                    ui.text(if query.is_empty() {
+                        "尚未添加应用"
+                    } else {
+                        "未找到匹配的应用"
+                    })
+                    .muted();
+                });
+                return;
+            }
+            let mut visible: Vec<_> = slots.iter().map(|&i| f.entries[i].clone()).collect();
+            let mut remove = None;
+            let moved = ui.key(&query, |ui| {
+                ui.reorderable(&mut visible, |v| v.id.to_lowercase())
+                    .w_fill()
+                    .gap(0)
+                    .show(|ui, item, _| {
+                        let (toggle, delete) = filter_row(ui, item);
+                        changed |= toggle;
+                        if delete {
+                            remove = Some(item.id.clone());
+                        }
+                    })
+            });
+            changed |= moved.is_some();
+            for (slot, item) in slots.into_iter().zip(visible) {
+                f.entries[slot] = item;
+            }
+            if let Some(id) = remove {
+                f.entries.retain(|v| v.id != id);
+                changed = true;
+            }
+        });
+    });
+    let added = filter_dialog(ui, &mut a.settings_ui, &mut f.entries);
+    if changed || added {
+        if f.entries.is_empty() {
+            f.applications.clear();
+        }
+        if f.mode == FilterMode::Default {
+            f.mode = FilterMode::Blacklist;
+        }
+        if a.apply_settings_update(
             ui,
             SettingsUpdate {
                 filter: Some(f),
                 ..Default::default()
             },
-        )
-        && add
-    {
-        a.settings_ui.application.clear();
+        ) && added
+        {
+            a.settings_ui.filter_app_id.clear();
+            a.settings_ui.filter_app_name.clear();
+            ui.close_dialog("add-filter-app");
+        }
     }
 }
 #[derive(Default)]
@@ -1202,6 +1568,118 @@ fn provider_card(ui: &mut Ui<'_>, a: &mut PopperApp, p: &PublicProviderConfig) {
         });
 }
 
+fn short_model_label(label: &str) -> &str {
+    label
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .unwrap_or(label)
+}
+
+fn model_select(
+    ui: &mut Ui<'_>,
+    key: &str,
+    label: &str,
+    model: &mut DefaultAiModel,
+    choices: &[(DefaultAiModel, String)],
+    short_trigger: bool,
+) -> bool {
+    let t = ui.theme();
+    let p = theme::palette(ui);
+    let full_label = choices
+        .iter()
+        .find(|(choice, _)| choice == model)
+        .map(|(_, label)| label.as_str())
+        .unwrap_or(if model.model_id.is_empty() {
+            "未指定"
+        } else {
+            &model.model_id
+        });
+    let trigger_label = if short_trigger {
+        short_model_label(full_label)
+    } else {
+        full_label
+    };
+    let state_key = ("model-select", key);
+    let state = ui.local(state_key, || (false, false));
+    let border = field_border(t, state);
+    let (_, trigger) = outlined_box(ui, label, t.radius, border, |ui| {
+        ui.row()
+            .w_fill()
+            .h(t.control_height)
+            .px(12)
+            .gap(8)
+            .items_center()
+            .bg_surface()
+            .rounded(t.radius)
+            .children_with_response(|ui| {
+                ui.text(trigger_label).w_fill().truncate();
+                ui.icon(IconName::ChevronDown)
+                    .size(14)
+                    .text_color(t.muted_foreground);
+            })
+    });
+
+    let mut changed = false;
+    let min_w = (trigger.rect().w - t.spacing * 4.0 - 2.0).max(0.0);
+    let is_open = ui
+        .popover(&trigger)
+        .children(|ui| {
+            let active_bg = if t.is_dark() {
+                cpui::Color::hex(0x4a90ff).alpha(0.22)
+            } else {
+                cpui::Color::hex(0xe3effe)
+            };
+            ui.column().min_w(min_w).gap(2).children(|ui| {
+                for (choice, label) in choices {
+                    let selected = *model == *choice;
+                    let row = ui
+                        .row()
+                        .w_fill()
+                        .px(10)
+                        .py(7)
+                        .gap(12)
+                        .rounded(7)
+                        .items_center();
+                    let row = if selected {
+                        row.bg(active_bg)
+                    } else {
+                        row.hover(|s| s.bg(p.hover_bg))
+                    };
+                    let (_, response) = row.children_with_response(|ui| {
+                        if selected {
+                            ui.text(label)
+                                .font_medium()
+                                .text_color(t.accent)
+                                .w_fill()
+                                .truncate();
+                            ui.icon(IconName::Check).size(14).text_color(t.accent);
+                        } else {
+                            ui.text(label).w_fill().truncate();
+                            ui.row().w(14).h(14).children(|_| {});
+                        }
+                    });
+                    if response.clicked() {
+                        if !selected {
+                            *model = choice.clone();
+                            changed = true;
+                        }
+                        ui.close_popover();
+                    }
+                }
+            });
+        })
+        .is_some();
+    let next = (is_open, trigger.hovered());
+    if next != state {
+        ui.local_mut(state_key, || (false, false), |v| *v = next);
+        ui.request_repaint();
+    }
+    changed
+}
+
 fn actions(ui: &mut Ui<'_>, a: &mut PopperApp) {
     let mut choices = vec![(DefaultAiModel::default(), "未指定".to_string())];
     for p in &a.public_settings.providers {
@@ -1241,21 +1719,18 @@ fn actions(ui: &mut Ui<'_>, a: &mut PopperApp) {
             .gap(20)
             .items_start()
             .children(|ui| {
-                ui.column().w_fill().gap(8).children(|ui| {
-                    ui.text("默认 AI 模型").font_semibold();
-                    let mut model = a.public_settings.default_ai.clone();
-                    if ui.select(&mut model, &choices).w_fill().changed() {
-                        a.apply_settings_update(
-                            ui,
-                            SettingsUpdate {
-                                default_ai: Some(model),
-                                ..Default::default()
-                            },
-                        );
-                    }
-                });
-                ui.column().w_fill().gap(8).children(|ui| {
-                    ui.text("快捷键").font_semibold();
+                let mut model = a.public_settings.default_ai.clone();
+                if model_select(ui, "default", "默认 AI 模型", &mut model, &choices, true) {
+                    a.apply_settings_update(
+                        ui,
+                        SettingsUpdate {
+                            default_ai: Some(model),
+                            ..Default::default()
+                        },
+                    );
+                }
+
+                ui.column().w_fill().gap(6).children(|ui| {
                     shortcut(ui, a);
                 });
             });
@@ -1270,7 +1745,7 @@ fn actions(ui: &mut Ui<'_>, a: &mut PopperApp) {
         .children(|ui| {
             for (page, title) in [
                 (ActionPage::Actions, "划词动作"),
-                (ActionPage::Result, "结果窗口"),
+                (ActionPage::Result, "动作浮窗"),
                 (ActionPage::Filter, "应用过滤"),
             ] {
                 let selected = a.settings_ui.page == page;
@@ -1294,81 +1769,88 @@ fn actions(ui: &mut Ui<'_>, a: &mut PopperApp) {
         });
     ui.key(a.settings_ui.page, |ui| match a.settings_ui.page {
         ActionPage::Result => card(ui, |ui| result(ui, a)),
-        ActionPage::Filter => card(ui, |ui| {
-            ui.column()
-                .w_fill()
-                .p(18)
-                .gap(12)
-                .children(|ui| filter(ui, a))
-        }),
+        ActionPage::Filter => filter(ui, a),
         ActionPage::Actions => action_list(ui, a, choices),
     });
-}
-fn action_header(ui: &mut Ui<'_>, title: &str) {
-    ui.row().w_fill().px(16).py(10).children(|ui| {
-        ui.text(title).font_semibold();
-    });
-    ui.separator();
 }
 fn action_list(ui: &mut Ui<'_>, a: &mut PopperApp, mut choices: Vec<(DefaultAiModel, String)>) {
     let mut list = a.public_settings.actions.clone();
     let p = theme::palette(ui);
     let t = ui.theme();
-    ui.column().w_fill().gap(8).children(|ui| {
-        ui.text("桌面预览舞台").font_semibold();
-        card(ui, |ui| {
-            action_header(ui, "界面预览 (桌面悬浮动作条)");
-            ui.stack()
-                .w_fill()
-                .justify_center()
-                .items_center()
-                .children(|ui| {
-                    ui.canvas(cpui::Sizing::FILL, 96)
-                        .pointer_events_none()
-                        .paint(|canvas| {
-                            let (w, h) = canvas.size();
-                            let dot = t.foreground.alpha(0.13);
-                            for x in (8..w as usize).step_by(16) {
-                                for y in (8..h as usize).step_by(16) {
-                                    canvas.rounded(
-                                        cpui::Rect::new(x as f32 - 1., y as f32 - 1., 2., 2.),
-                                        1.,
-                                        dot,
-                                    );
+    outlined_box(ui, "划词悬浮动作条", 12., t.border, |ui| {
+        ui.column()
+            .bg_surface()
+            .rounded(12)
+            .w_fill()
+            .gap(0)
+            .children(|ui| {
+                ui.stack()
+                    .w_fill()
+                    .justify_center()
+                    .items_center()
+                    .children(|ui| {
+                        ui.canvas(cpui::Sizing::FILL, 96)
+                            .pointer_events_none()
+                            .paint(|canvas| {
+                                let (w, h) = canvas.size();
+                                let dot = t.foreground.alpha(0.13);
+                                for x in (8..w as usize).step_by(16) {
+                                    for y in (8..h as usize).step_by(16) {
+                                        canvas.rounded(
+                                            cpui::Rect::new(x as f32 - 1., y as f32 - 1., 2., 2.),
+                                            1.,
+                                            dot,
+                                        );
+                                    }
                                 }
-                            }
-                        });
-                    ui.flow()
-                        .gap(6)
-                        .px(14)
-                        .py(8)
-                        .bg_surface()
-                        .bordered()
-                        .rounded_full()
-                        .shadow_md()
-                        .children(|ui| {
-                            theme::popper_icon(ui, 18.);
-                            ui.text("Ask AI").font_medium();
-                            ui.column().w(1).h(18).bg(t.border).children(|_| {});
-                            for item in list
-                                .iter()
-                                .filter(|v| v.enabled && v.kind != ActionKind::Ask)
-                                .take(MAX_ENABLED_ACTIONS)
-                            {
+                            });
+                        let mut actions = list
+                            .iter()
+                            .filter(|v| v.enabled && v.kind != ActionKind::Ask)
+                            .take(MAX_ENABLED_ACTIONS)
+                            .peekable();
+                        let has_actions = actions.peek().is_some();
+                        ui.row()
+                            .items_center()
+                            .gap(4)
+                            .px(8)
+                            .py(6)
+                            .bg_surface()
+                            .bordered()
+                            .rounded_full()
+                            .shadow_md()
+                            .children(|ui| {
                                 ui.row()
-                                    .gap(3)
-                                    .p(4)
-                                    .rounded_md()
+                                    .items_center()
+                                    .gap(6)
+                                    .px(8)
+                                    .py(4)
+                                    .rounded_full()
                                     .hover(|s| s.bg(p.hover_bg))
                                     .children(|ui| {
-                                        ui.icon(super::icons::action(&item.icon))
-                                            .text_color(t.accent);
-                                        ui.text(&item.name).text_sm();
+                                        theme::popper_icon(ui, 18.);
+                                        ui.text("Ask AI").font_medium();
                                     });
-                            }
-                        });
-                });
-        });
+                                if has_actions {
+                                    ui.column().w(1).h(18).bg(t.border).children(|_| {});
+                                }
+                                for item in actions {
+                                    ui.row()
+                                        .items_center()
+                                        .gap(4)
+                                        .px(8)
+                                        .py(4)
+                                        .rounded_full()
+                                        .hover(|s| s.bg(p.hover_bg))
+                                        .children(|ui| {
+                                            ui.icon(super::icons::action(&item.icon))
+                                                .text_color(t.accent);
+                                            ui.text(&item.name).text_sm().truncate();
+                                        });
+                                }
+                            });
+                    });
+            });
     });
     let mut changed = false;
     let mut committed = false;
@@ -1376,12 +1858,15 @@ fn action_list(ui: &mut Ui<'_>, a: &mut PopperApp, mut choices: Vec<(DefaultAiMo
         ui.text("动作列表").font_semibold();
         card(ui, |ui| {
             let add = ui.row().w_fill().px(16).py(10).gap(8).children(|ui| {
-                ui.text("已启用的划词动作").font_semibold();
+                theme::framed_input(ui, "action-search", Some(200.), |ui| {
+                    ui.text_input(&mut a.settings_ui.action_search)
+                        .placeholder("搜索动作")
+                        .unframed()
+                        .w_fill()
+                        .response()
+                });
                 ui.spacer();
-                ui.text_input(&mut a.settings_ui.action_search)
-                    .placeholder("搜索动作")
-                    .w(150);
-                ui.button("+ 新增动作").small().outline().clicked()
+                ui.button("新增动作").outline().clicked()
             });
             // Keep hidden actions in their original slots during filtered reordering.
             let query = a.settings_ui.action_search.trim().to_lowercase();
@@ -1577,22 +2062,173 @@ fn action_list(ui: &mut Ui<'_>, a: &mut PopperApp, mut choices: Vec<(DefaultAiMo
         }
     }
 }
-fn outlined_field(ui: &mut Ui<'_>, label: &str, field: impl FnOnce(&mut Ui<'_>)) {
-    ui.stack().w_fill().pt(9).children(|ui| {
-        field(ui);
-        ui.row().w_fill().offset(10, -10).children(|ui| {
-            ui.canvas(cpui::Sizing::FILL, 16)
-                .pointer_events_none()
-                .paint(|p| {
-                    let font = cpui::Font::ui(12.);
-                    let width = p.measure(font, label);
-                    p.rect(cpui::Rect::new(0., 0., width + 8., 16.), p.theme().surface);
-                    p.text(font, (4., 1.), label, p.theme().muted_foreground);
-                });
-        });
-    });
+fn config_box<'u, 'a>(
+    box_node: cpui::Container<'u, 'a>,
+    t: cpui::Theme,
+    active: bool,
+) -> cpui::Container<'u, 'a> {
+    if active {
+        box_node.border(1., t.accent)
+    } else {
+        box_node.bordered().hover(|s| s.border(1., t.border_strong))
+    }
 }
-fn segments<T: Copy + Eq>(ui: &mut Ui<'_>, selected: T, options: [(T, &str); 3]) -> Option<T> {
+fn outlined_box<R>(
+    ui: &mut Ui<'_>,
+    label: &str,
+    radius: f32,
+    border: cpui::Color,
+    field: impl FnOnce(&mut Ui<'_>) -> R,
+) -> R {
+    use std::f32::consts::{FRAC_PI_2, PI};
+    ui.stack().w_fill().children(|ui| {
+        let result = ui.column().w_fill().pt(9).children(field);
+        ui.canvas(cpui::Sizing::FILL, cpui::Sizing::FILL)
+            .pointer_events_none()
+            .paint(|p| {
+                let (w, h) = p.size();
+                if w < 2. || h <= 11. {
+                    return;
+                }
+                let (x_left, x_right) = (0.5, w - 0.5);
+                let (y_top, y_bot) = (9.5, h - 0.5);
+                let r = (radius - 0.5)
+                    .max(0.)
+                    .min((x_right - x_left) / 2.)
+                    .min((y_bot - y_top) / 2.);
+                let font = cpui::Font::ui(12.);
+                let label_w = p.measure(font, label);
+                let gap_start = (x_left + r).max(12.);
+                let gap_end = (gap_start + label_w + 8.).min(x_right - r);
+                let mut path = cpui::Path::new();
+                path.move_to(gap_end, y_top);
+                if gap_end < x_right - r {
+                    path.line_to(x_right - r, y_top);
+                }
+                path.arc((x_right - r, y_top + r), r, -FRAC_PI_2, 0.)
+                    .line_to(x_right, y_bot - r)
+                    .arc((x_right - r, y_bot - r), r, 0., FRAC_PI_2)
+                    .line_to(x_left + r, y_bot)
+                    .arc((x_left + r, y_bot - r), r, FRAC_PI_2, PI)
+                    .line_to(x_left, y_top + r)
+                    .arc((x_left + r, y_top + r), r, PI, 3. * FRAC_PI_2);
+                if x_left + r < gap_start {
+                    path.line_to(gap_start, y_top);
+                }
+                p.stroke_path(&path, cpui::StrokeStyle::new(1.), border);
+                p.text(
+                    font,
+                    (gap_start + 4., 0.),
+                    label,
+                    p.theme().muted_foreground,
+                );
+            });
+        result
+    })
+}
+
+fn field_border(t: cpui::Theme, (active, hovered): (bool, bool)) -> cpui::Color {
+    if active {
+        t.accent
+    } else if hovered {
+        t.border_strong
+    } else {
+        t.border
+    }
+}
+
+fn outlined_input(
+    ui: &mut Ui<'_>,
+    key: &str,
+    label: &str,
+    value: &mut String,
+    placeholder: &str,
+    password: bool,
+) {
+    outlined_editor(ui, key, label, |ui| {
+        let t = ui.theme();
+        let (resp, frame) = ui
+            .row()
+            .w_fill()
+            .h(t.control_height)
+            .px(12)
+            .items_center()
+            .bg_surface()
+            .rounded(t.radius)
+            .children_with_response(|ui| {
+                theme::blinking_caret(ui, ("outlined-input", key), |ui| {
+                    let input = ui
+                        .text_input(value)
+                        .unframed()
+                        .placeholder(placeholder)
+                        .w_fill();
+                    if password {
+                        input.password().revealable()
+                    } else {
+                        input
+                    }
+                    .response()
+                })
+            });
+        theme::focus_input(ui, &frame, &resp);
+        (resp.focused(), resp.hovered() || frame.hovered())
+    })
+}
+
+fn outlined_multiline(
+    ui: &mut Ui<'_>,
+    key: &str,
+    label: &str,
+    value: &mut String,
+    placeholder: &str,
+    rows: u32,
+) {
+    outlined_editor(ui, key, label, |ui| {
+        let t = ui.theme();
+        let (resp, frame) = ui
+            .row()
+            .w_fill()
+            .px(12)
+            .py(8)
+            .bg_surface()
+            .rounded(t.radius)
+            .children_with_response(|ui| {
+                theme::blinking_caret(ui, ("outlined-multiline", key), |ui| {
+                    ui.text_input(value)
+                        .unframed()
+                        .multiline(rows)
+                        .placeholder(placeholder)
+                        .w_fill()
+                        .response()
+                })
+            });
+        theme::focus_input(ui, &frame, &resp);
+        (resp.focused(), resp.hovered() || frame.hovered())
+    })
+}
+
+fn outlined_editor(
+    ui: &mut Ui<'_>,
+    key: &str,
+    label: &str,
+    field: impl FnOnce(&mut Ui<'_>) -> (bool, bool),
+) {
+    let t = ui.theme();
+    let state_key = ("outlined-input", &key);
+    let state = ui.local(state_key, || (false, false));
+    let next = outlined_box(ui, label, t.radius, field_border(t, state), field);
+    if state != next {
+        ui.local_mut(state_key, || (false, false), |v| *v = next);
+        ui.request_repaint();
+    }
+}
+
+fn segments<T: Copy + Eq>(
+    ui: &mut Ui<'_>,
+    selected: T,
+    options: [(T, &str); 3],
+    bordered: bool,
+) -> Option<T> {
     let p = theme::palette(ui);
     let mut change = None;
     let active_bg = if ui.theme().is_dark() {
@@ -1600,40 +2236,36 @@ fn segments<T: Copy + Eq>(ui: &mut Ui<'_>, selected: T, options: [(T, &str); 3])
     } else {
         cpui::Color::hex(0xe3effe)
     };
-    ui.row()
-        .w_fill()
-        .bg_surface()
-        .bordered()
-        .rounded(8)
-        .gap(0)
-        .children(|ui| {
-            for (index, (mode, label)) in options.into_iter().enumerate() {
-                if index != 0 {
-                    ui.vertical_separator();
-                }
-                let active = selected == mode;
-                let row = ui.row().w_fill().items_center().py(7).gap(4).rounded(7);
-                let row = if active {
-                    row.bg(active_bg)
-                } else {
-                    row.hover(|s| s.bg(p.hover_bg))
-                };
-                if row
-                    .children_with_response(|ui| {
-                        ui.spacer();
-                        if active {
-                            ui.icon(IconName::Check).size(14);
-                        }
-                        ui.text(label).font_medium();
-                        ui.spacer();
-                    })
-                    .1
-                    .clicked()
-                {
-                    change = Some(mode);
-                }
+    let row = ui.row().w_fill().bg_surface().rounded(8).gap(0);
+    let row = if bordered { row.bordered() } else { row };
+    row.children(|ui| {
+        for (index, (mode, label)) in options.into_iter().enumerate() {
+            if index != 0 {
+                ui.vertical_separator();
             }
-        });
+            let active = selected == mode;
+            let row = ui.row().w_fill().items_center().py(7).gap(4).rounded(7);
+            let row = if active {
+                row.bg(active_bg)
+            } else {
+                row.hover(|s| s.bg(p.hover_bg))
+            };
+            if row
+                .children_with_response(|ui| {
+                    ui.spacer();
+                    if active {
+                        ui.icon(IconName::Check).size(14);
+                    }
+                    ui.text(label).font_medium();
+                    ui.spacer();
+                })
+                .1
+                .clicked()
+            {
+                change = Some(mode);
+            }
+        }
+    });
     change
 }
 fn action_form(ui: &mut Ui<'_>, item: &mut ActionDefinition, choices: &[(DefaultAiModel, String)]) {
@@ -1645,87 +2277,100 @@ fn action_form(ui: &mut Ui<'_>, item: &mut ActionDefinition, choices: &[(Default
     };
     let t = ui.theme();
     ui.row().w_fill().gap(12).items_end().children(|ui| {
-        let (_, trigger) = ui
-            .row()
-            .h(t.control_height)
-            .px(12)
-            .gap(6)
-            .items_center()
-            .bg_surface()
-            .bordered()
-            .rounded(t.radius)
-            .hover(|s| s.bg(p.hover_bg))
-            .children_with_response(|ui| {
-                ui.icon(super::icons::action(&item.icon)).size(16);
-                ui.text("图标").font_medium();
-                ui.icon(IconName::ChevronDown)
-                    .size(14)
-                    .text_color(t.muted_foreground);
-            });
-        ui.popover(&trigger).w(220).children(|ui| {
-            ui.flow().w_fill().gap(6).children(|ui| {
-                for icon in [
-                    "sparkles",
-                    "globe",
-                    "book-open",
-                    "file-text",
-                    "wand-2",
-                    "message-circle",
-                    "search",
-                    "code",
-                    "terminal",
-                    "lightbulb",
-                    "pen-line",
-                ] {
-                    let tile = ui.row().p(8).rounded(6);
-                    let tile = if item.icon == icon {
-                        tile.bg(active_bg)
-                    } else {
-                        tile.hover(|s| s.bg(p.hover_bg))
-                    };
-                    if tile
-                        .children_with_response(|ui| {
-                            ui.icon(super::icons::action(icon)).size(16);
-                        })
-                        .1
-                        .clicked()
-                    {
-                        item.icon = icon.into();
-                        ui.close_popover();
+        let was_open = ui.local("action-icon-open", || false);
+        let (_, trigger) = config_box(
+            ui.row()
+                .h(t.control_height)
+                .px(12)
+                .gap(6)
+                .items_center()
+                .bg_surface()
+                .rounded(t.radius),
+            t,
+            was_open,
+        )
+        .children_with_response(|ui| {
+            ui.icon(super::icons::action(&item.icon)).size(16);
+            ui.text("图标").font_medium();
+            ui.icon(IconName::ChevronDown)
+                .size(14)
+                .text_color(t.muted_foreground);
+        });
+        let is_open = ui
+            .popover(&trigger)
+            .w(220)
+            .children(|ui| {
+                ui.flow().w_fill().gap(6).children(|ui| {
+                    for icon in [
+                        "sparkles",
+                        "globe",
+                        "book-open",
+                        "file-text",
+                        "wand-2",
+                        "message-circle",
+                        "search",
+                        "code",
+                        "terminal",
+                        "lightbulb",
+                        "pen-line",
+                    ] {
+                        let tile = ui.row().p(8).rounded(6);
+                        let tile = if item.icon == icon {
+                            tile.bg(active_bg)
+                        } else {
+                            tile.hover(|s| s.bg(p.hover_bg))
+                        };
+                        if tile
+                            .children_with_response(|ui| {
+                                ui.icon(super::icons::action(icon)).size(16);
+                            })
+                            .1
+                            .clicked()
+                        {
+                            item.icon = icon.into();
+                            ui.close_popover();
+                        }
                     }
-                }
-            });
-        });
-        outlined_field(ui, "动作名称", |ui| {
-            ui.text_input(&mut item.name)
-                .placeholder("例如：总结提炼")
-                .w_fill();
-        });
+                });
+            })
+            .is_some();
+        if is_open != was_open {
+            ui.local_mut("action-icon-open", || false, |open| *open = is_open);
+            ui.request_repaint();
+        }
+        outlined_input(
+            ui,
+            "action-name",
+            "动作名称",
+            &mut item.name,
+            "例如：总结提炼",
+            false,
+        );
     });
     if item.kind == ActionKind::Ask {
         ui.text("提问固定使用默认模型，思考模式关闭").muted();
     } else {
-        outlined_field(ui, "使用模型", |ui| {
-            let mut model = DefaultAiModel {
-                provider_id: item.provider_id.clone().unwrap_or_default(),
-                model_id: item.model_id.clone().unwrap_or_default(),
-            };
-            if ui.select(&mut model, choices).w_fill().changed() {
-                item.provider_id = (!model.provider_id.is_empty()).then_some(model.provider_id);
-                item.model_id = (!model.model_id.is_empty()).then_some(model.model_id);
-            }
-        });
+        let mut model = DefaultAiModel {
+            provider_id: item.provider_id.clone().unwrap_or_default(),
+            model_id: item.model_id.clone().unwrap_or_default(),
+        };
+        if model_select(ui, "action", "使用模型", &mut model, choices, false) {
+            item.provider_id = (!model.provider_id.is_empty()).then_some(model.provider_id);
+            item.model_id = (!model.model_id.is_empty()).then_some(model.model_id);
+        }
+
         use ThinkingMode::*;
         let selected = match item.thinking_mode {
             Off => Off,
             Auto => Auto,
             _ => High,
         };
-        outlined_field(ui, "思考模式", |ui| {
+        outlined_box(ui, "思考模式", 8., t.border, |ui| {
             if let Some(mode) = segments(
                 ui,
                 selected,
                 [(Off, "关闭"), (Auto, "自动"), (High, "深度思考")],
+                false,
             ) {
                 item.thinking_mode = mode;
             }
@@ -1733,12 +2378,14 @@ fn action_form(ui: &mut Ui<'_>, item: &mut ActionDefinition, choices: &[(Default
     }
     ui.column().w_fill().gap(6).children(|ui| {
         let prompt = item.prompt.get_or_insert_with(String::new);
-        outlined_field(ui, "提示词模板 (Prompt)", |ui| {
-            ui.text_input(prompt)
-                .multiline(6)
-                .placeholder("请输入提示词模板…")
-                .w_fill();
-        });
+        outlined_multiline(
+            ui,
+            "prompt",
+            "提示词模板 (Prompt)",
+            prompt,
+            "请输入提示词模板…",
+            6,
+        );
         ui.row().w_fill().gap(8).items_center().children(|ui| {
             ui.text("插入变量:").text_sm().muted();
             for variable in [
@@ -1776,6 +2423,7 @@ fn action_form(ui: &mut Ui<'_>, item: &mut ActionDefinition, choices: &[(Default
                 ui,
                 item.output_mode,
                 [(Popup, "浮窗显示"), (Replace, "直接替换"), (Copy, "仅复制")],
+                true,
             ) {
                 item.output_mode = mode;
             }
@@ -1974,26 +2622,30 @@ fn add_provider(ui: &mut Ui<'_>, a: &mut PopperApp, f: &mut ProviderForm) {
     .into_iter()
     .chain(dsh.then_some(("DSH 工作区（可选）", &mut f.workspace, "例如: /workspace")))
     {
-        outlined_field(ui, label, |ui| {
-            ui.text_input(value).placeholder(hint).w_fill();
-        });
+        outlined_input(ui, label, label, value, hint, false);
     }
-    outlined_field(ui, "API Key", |ui| {
-        ui.text_input(&mut f.api_key)
-            .password()
-            .revealable()
-            .placeholder("请输入 API 密钥")
-            .w_fill();
-    });
+    outlined_input(
+        ui,
+        "api-key",
+        "API Key",
+        &mut f.api_key,
+        "请输入 API 密钥",
+        true,
+    );
     ui.column().w_fill().gap(5).children(|ui| {
         ui.text("模型列表").font_semibold();
-        ui.column()
-            .w_fill()
-            .bg_surface()
-            .bordered()
-            .rounded(10)
-            .gap(0)
-            .children(|ui| draft_models(ui, a, f));
+        let t = ui.theme();
+        let was_focused = ui.local("draft-models-focused", || false);
+        let focused = config_box(
+            ui.column().w_fill().bg_surface().rounded(10).gap(0),
+            t,
+            was_focused,
+        )
+        .children(|ui| draft_models(ui, a, f));
+        if focused != was_focused {
+            ui.local_mut("draft-models-focused", || false, |v| *v = focused);
+            ui.request_repaint();
+        }
     });
     ui.row()
         .w_fill()
@@ -2046,20 +2698,22 @@ fn add_provider(ui: &mut Ui<'_>, a: &mut PopperApp, f: &mut ProviderForm) {
         });
 }
 
-fn draft_models(ui: &mut Ui<'_>, a: &mut PopperApp, f: &mut ProviderForm) {
-    ui.row()
+fn draft_models(ui: &mut Ui<'_>, a: &mut PopperApp, f: &mut ProviderForm) -> bool {
+    let (input, frame) = ui
+        .row()
         .w_fill()
         .px(10)
         .py(6)
         .gap(6)
         .items_center()
-        .children(|ui| {
-            let input = ui
-                .text_input(&mut f.model_input)
-                .unframed()
-                .placeholder("搜索或手动添加模型 ID")
-                .w_fill()
-                .response();
+        .children_with_response(|ui| {
+            let input = theme::blinking_caret(ui, "provider-model-input", |ui| {
+                ui.text_input(&mut f.model_input)
+                    .unframed()
+                    .placeholder("搜索或手动添加模型 ID")
+                    .w_fill()
+                    .response()
+            });
             let enter = input.focused() && ui.input().preedit.is_empty() && input.submitted();
             let id = f.model_input.trim();
             if !id.is_empty() {
@@ -2105,7 +2759,10 @@ fn draft_models(ui: &mut Ui<'_>, a: &mut PopperApp, f: &mut ProviderForm) {
             ) {
                 f.probe(a, true);
             }
+            input
         });
+    theme::focus_input(ui, &frame, &input);
+    let focused = input.focused();
     ui.separator();
     let query = f.model_input.trim().to_lowercase();
     let p = theme::palette(ui);
@@ -2170,4 +2827,5 @@ fn draft_models(ui: &mut Ui<'_>, a: &mut PopperApp, f: &mut ProviderForm) {
             })
             .children(chips);
     });
+    focused
 }
