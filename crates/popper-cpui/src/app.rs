@@ -787,6 +787,7 @@ impl App for PopperApp {
             if self.toolbar.selection.is_none() {
                 return;
             }
+            platform::configure_floating_window(ui);
             if let Some((cx, cy)) = self.toolbar.anchor {
                 platform::position_toolbar_at_cursor(ui, cx, cy);
             } else if !self.toolbar.centered_once
@@ -794,7 +795,6 @@ impl App for PopperApp {
             {
                 self.toolbar.centered_once = true;
             }
-            platform::configure_floating_window(ui);
             ui::toolbar::show(ui, self);
             platform::sync_toolbar_native(ui, self.toolbar.ask_expanded);
             return;
@@ -810,6 +810,7 @@ impl App for PopperApp {
                 .iter_mut()
                 .find(|s| window_result(&s.session_id) == w)
             {
+                platform::configure_floating_window(ui);
                 if let Some(placement) = s.initial_placement.take() {
                     if platform::position_window_at(ui, placement) {
                         s.last_known_size = ui.window_size();
@@ -823,7 +824,6 @@ impl App for PopperApp {
                         Err(e) => eprintln!("保存动作浮窗尺寸失败 {e}"),
                     }
                 }
-                platform::configure_floating_window(ui);
                 if ui::result::show(ui, s, &self.actions, &self.sink, &self.public_settings) {
                     let notice = s.error.as_deref().and_then(ui::toolbar::notice);
                     self.open_settings_with_guidance(ui, Some("providers"), notice);

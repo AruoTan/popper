@@ -1231,13 +1231,6 @@ fn result_card(
                 s.pinned = !s.pinned;
                 ui.set_always_on_top(s.pinned);
             }
-            if running {
-                if icon(ui, Stop, "停止")
-                    && let Err(e) = a.cancel(sink, &s.session_id)
-                {
-                    s.error = Some(e.to_string())
-                }
-            }
             open = icon(ui, Settings, "设置");
             if icon(ui, Close, "关闭") {
                 ui.request_close();
@@ -1431,6 +1424,7 @@ fn composer(
         }
     }
     let mut send = false;
+    let mut stop = false;
     if !s.suggesting_query
         && let Some(word) = suggestions(ui, &s.suggestions)
     {
@@ -1504,7 +1498,7 @@ fn composer(
         let pad_top = ((32.0 - line) / 2.0).max(2.0).round();
         let pad_bottom = (32.0 - pad_top - advance).max(2.0).round();
         let last_width = ui.local("composer-width", || 0.0_f32);
-        let ((response, enabled), frame) = ui
+        let ((response, can_send), frame) = ui
             .row()
             .w_fill()
             .min_h(42)
@@ -1563,11 +1557,11 @@ fn composer(
                                 .response()
                         })
                     });
-                let enabled = !running
+                let can_send = !running
                     && (!s.follow_up.trim().is_empty() || !s.follow_up_attachments.is_empty());
                 ui.column().justify_end().children(|ui| {
                     let button = ui.row().size(32, 32).center().rounded_full();
-                    let button = if enabled {
+                    let button = if running || can_send {
                         button
                             .bg(t.accent)
                             .hover(|s| s.bg(t.accent_hover))
@@ -1575,15 +1569,29 @@ fn composer(
                     } else {
                         button.bg(t.accent.alpha(0.45))
                     };
-                    send |= button
+                    let clicked = button
                         .children_with_response(|ui| {
-                            ui.icon(Send).size(15).text_color(t.accent_foreground);
+                            if running {
+                                ui.column()
+                                    .size(10, 10)
+                                    .rounded(2.5)
+                                    .bg(t.accent_foreground)
+                                    .children(|_| {});
+                            } else {
+                                ui.icon(Send).size(15).text_color(t.accent_foreground);
+                            }
                         })
                         .1
-                        .clicked()
-                        && enabled;
+                        .clicked();
+                    if clicked {
+                        if running {
+                            stop = true;
+                        } else if can_send {
+                            send = true;
+                        }
+                    }
                 });
-                (response, enabled)
+                (response, can_send)
             });
         if s.follow_up != old || (frame.rect().w - last_width).abs() > 0.5 {
             ui.local_mut("composer-width", || 0.0_f32, |w| *w = frame.rect().w);
@@ -1591,7 +1599,12 @@ fn composer(
         }
         theme::focus_input(ui, &frame, &response);
         ui.local_mut("composer-response", || None, |last| *last = Some(response));
-        if send && enabled {
+        if stop {
+            match a.cancel(sink, &s.session_id) {
+                Ok(_) => s.sync(a),
+                Err(e) => s.error = Some(e.to_string()),
+            }
+        } else if send && can_send {
             s.submit(a, sink)
         } else if translate && s.follow_up != old && s.follow_up_attachments.is_empty() {
             s.suggest(a, sink, false)

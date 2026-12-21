@@ -338,10 +338,42 @@ mod native {
     use cpui::raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use std::sync::atomic::{AtomicIsize, Ordering};
     use windows::Win32::{
-        Foundation::{HWND, POINT, RECT},
+        Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
         Graphics::Gdi::*,
-        UI::WindowsAndMessaging::*,
+        UI::{
+            Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
+            WindowsAndMessaging::*,
+        },
     };
+
+    const FLOATING_SUBCLASS: usize = 0x706f_7066;
+
+    unsafe extern "system" fn floating_window_subclass(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+        uid: usize,
+        _: usize,
+    ) -> LRESULT {
+        unsafe {
+            match msg {
+                WM_STYLECHANGING if wparam.0 as i32 == GWL_EXSTYLE.0 => {
+                    // Keep CPUI's layered surface when winit rewrites the extended style.
+                    if let Some(style) = (lparam.0 as *mut STYLESTRUCT).as_mut() {
+                        style.styleNew |= WS_EX_LAYERED.0;
+                    }
+                }
+                WM_ERASEBKGND => return LRESULT(1),
+                WM_NCDESTROY => {
+                    let _ = RemoveWindowSubclass(hwnd, Some(floating_window_subclass), uid);
+                }
+                _ => {}
+            }
+            DefSubclassProc(hwnd, msg, wparam, lparam)
+        }
+    }
+
     pub fn configure_floating_window(ui: &mut cpui::Ui<'_>) {
         use windows::Win32::Graphics::Dwm::*;
 
@@ -353,6 +385,7 @@ mod native {
         let hwnd = HWND(id as _);
         let policy = DWMNCRP_DISABLED;
         let corner = DWMWCP_DONOTROUND;
+        let disable_transitions = windows::core::BOOL(1);
         unsafe {
             let _ = DwmSetWindowAttribute(
                 hwnd,
@@ -367,6 +400,13 @@ mod native {
                 (&raw const corner).cast(),
                 size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
             );
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_TRANSITIONS_FORCEDISABLED,
+                (&raw const disable_transitions).cast(),
+                size_of::<windows::core::BOOL>() as u32,
+            );
+            let _ = SetWindowSubclass(hwnd, Some(floating_window_subclass), FLOATING_SUBCLASS, 0);
         }
         ui.local_mut("floating-window-dwm", || 0isize, |v| *v = id);
     }
