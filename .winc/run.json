@@ -1,0 +1,65 @@
+{
+  // 调试配置的每项需要 name 和 type。去掉行首的斜杠即可使用这个示例。
+  // "debug": [
+  //   {
+  //     "name": "main",
+  //     "type": "lldb",
+  //     "build": "clang -g main.c -o main.out",
+  //     "program": "main.out",
+  //     "args": [],
+  //     "cwd": "."
+  //   }
+  // ],
+  // 每项需要 name 和 command；args、cwd、env 为可选项。
+  "configurations": [
+    {
+      "name": "package:portable:cpui:windows:xwin",
+      "command": "pnpm run package:portable:cpui:windows:xwin",
+      "args": [],
+      "cwd": ".",
+      "env": {}
+    },
+    {
+      "name": "build:cpui:windows:xwin",
+      "command": "pnpm run build:cpui:windows:xwin",
+      "args": [],
+      "cwd": ".",
+      "env": {}
+    },
+    {
+      "name": "check:windows:xwin",
+      "command": "cargo xwin check --workspace --target x86_64-pc-windows-msvc",
+      "args": [],
+      "cwd": ".",
+      "env": {}
+    },
+    {
+      "name": "check",
+      "command": "cargo check --workspace",
+      "args": [],
+      "cwd": ".",
+      "env": {}
+    },
+    {
+      "name": "build:cpui",
+      "command": "pnpm run build:cpui",
+      "args": [],
+      "cwd": ".",
+      "env": {}
+    },
+    {
+      "name": "run popper-cpui",
+      "command": "cargo run -p popper-cpui",
+      "args": [],
+      "cwd": ".",
+      "env": {}
+    },
+    {
+      "name": "test (cargo)",
+      "command": "cargo test --workspace",
+      "args": [],
+      "cwd": ".",
+      "env": {}
+    }
+  ]
+}
