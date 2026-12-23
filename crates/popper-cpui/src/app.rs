@@ -1,5 +1,6 @@
 use crate::{
     bridge::{CpuiActionSink, UiEvent, spawn_selection_loop},
+    capture::{self, session::CaptureRuntime},
     desktop::{DesktopEvent, DesktopIntegration},
     platform::{self, WindowPlacement},
     theme, ui,
@@ -29,6 +30,15 @@ use std::{
 use ui::toolbar::ToolbarState;
 
 use ui::result::ResultSessionState;
+pub fn window_capture() -> Window {
+    Window::named("capture")
+}
+pub fn window_pin(id: &str) -> Window {
+    Window::named(("pin", id))
+}
+pub fn window_pin_toolbar(id: &str) -> Window {
+    Window::named(("pin-toolbar", id))
+}
 pub fn window_toolbar() -> Window {
     Window::named("selection-toolbar")
 }
@@ -43,6 +53,8 @@ pub fn window_result(id: &str) -> Window {
 }
 
 pub struct RuntimeDiagnostics {
+    pub capture_shortcut: Option<String>,
+    pub paste_shortcut: Option<String>,
     pub shortcut: Option<String>,
     pub selection: Option<String>,
     pub trusted: bool,
@@ -73,6 +85,7 @@ pub struct PopperApp {
     pub settings_guidance: Option<String>,
     pending_quit: bool,
     initial_launch_flags: Vec<DesktopEvent>,
+    pub capture: CaptureRuntime,
     pub quick_ask: ui::quick_ask::QuickAskState,
 }
 impl PopperApp {
@@ -97,9 +110,7 @@ impl PopperApp {
             state.desktop.set_tray_enabled(true, trusted, None)
         }
         state.diagnostics.trusted = trusted;
-        state.diagnostics.shortcut = state
-            .desktop
-            .sync_quick_ask_shortcut(Some(&state.public_settings.quick_ask_shortcut));
+        state.sync_shortcuts();
         state.start_monitor();
         Ok(state)
     }
@@ -121,6 +132,8 @@ impl PopperApp {
             selection_monitor: None,
             public_settings,
             diagnostics: RuntimeDiagnostics {
+                capture_shortcut: None,
+                paste_shortcut: None,
                 shortcut: None,
                 selection: None,
                 trusted: true,
@@ -137,6 +150,7 @@ impl PopperApp {
             settings_guidance: None,
             pending_quit: false,
             initial_launch_flags,
+            capture: Default::default(),
             quick_ask: Default::default(),
         };
         Ok(state)
@@ -180,13 +194,84 @@ impl PopperApp {
             self.desktop
                 .set_tray_enabled(Self::show_tray(&next), self.diagnostics.trusted, waker);
         }
-        if self.public_settings.quick_ask_shortcut != next.quick_ask_shortcut {
-            self.diagnostics.shortcut = self
-                .desktop
-                .sync_quick_ask_shortcut(Some(&next.quick_ask_shortcut));
-        }
+        let changed = self.public_settings.quick_ask_shortcut != next.quick_ask_shortcut
+            || self.public_settings.capture.shortcut != next.capture.shortcut
+            || self.public_settings.capture.paste_shortcut != next.capture.paste_shortcut;
         self.public_settings = next;
+        if changed {
+            self.sync_shortcuts();
+        }
     }
+    fn sync_shortcuts(&mut self) {
+        [
+            self.diagnostics.shortcut,
+            self.diagnostics.capture_shortcut,
+            self.diagnostics.paste_shortcut,
+        ] = self.desktop.sync_shortcuts(&self.public_settings);
+    }
+
+    fn begin_capture(&mut self, app: &mut AppControl<'_>, demo: bool) -> Result<(), String> {
+        if self.capture.active.is_some() {
+            app.focus_window(window_capture());
+            return Ok(());
+        }
+        if let Some(m) = &self.selection_monitor {
+            m.stop().map_err(|e| e.to_string())?;
+        }
+        self.clear_toolbar();
+        app.close_window(window_toolbar());
+        if let Err(error) = self.capture.start_capture(&self.public_settings, demo) {
+            self.resume_monitor();
+            return Err(error);
+        }
+        if let Some(active) = &self.capture.active {
+            let opts = platform::capture_window_options(active.screen, active.scale);
+            let (light, dark) = theme::themes(&self.public_settings);
+            app.open_window(window_capture(), opts.themes(light, dark));
+        }
+        Ok(())
+    }
+
+    fn resume_monitor(&mut self) {
+        if let Some(m) = &self.selection_monitor {
+            self.diagnostics.selection = m.start().err().map(|e| e.to_string());
+        } else if self.diagnostics.trusted {
+            self.start_monitor();
+        }
+    }
+
+    fn sync_pin_visibility(&self, app: &mut AppControl<'_>) {
+        for pin in &self.capture.pins {
+            for (w, visible) in [
+                (window_pin(&pin.id), true),
+                (window_pin_toolbar(&pin.id), pin.toolbar_visible),
+            ] {
+                if app.windows().contains(&w) {
+                    if self.capture.pins_visible && visible {
+                        app.show_window(w);
+                    } else {
+                        app.hide_window(w);
+                    }
+                }
+            }
+        }
+    }
+
+    fn open_pin(&self, app: &mut AppControl<'_>, id: &str) {
+        self.sync_pin_visibility(app);
+        if let Some(pin) = self.capture.pins.iter().find(|p| p.id == id) {
+            let (light, dark) = theme::themes(&self.public_settings);
+            let opts = platform::pin_window_options(pin.bounds, pin.always_on_top);
+            app.open_window(
+                window_pin(id),
+                opts.decorations(false)
+                    .resizable(false)
+                    .size(pin.bounds.width as f32, pin.bounds.height as f32)
+                    .themes(light, dark),
+            );
+        }
+    }
+
     pub fn apply_settings_update(
         &mut self,
         ui: &mut Ui<'_>,
@@ -582,6 +667,28 @@ impl PopperApp {
 }
 impl App for PopperApp {
     fn close_requested(&mut self, window: Window) -> bool {
+        if window == window_capture() && self.capture.active.is_some() {
+            self.capture.cancel_capture();
+            self.resume_monitor();
+        }
+        if let Some(pin) = self
+            .capture
+            .pins
+            .iter_mut()
+            .find(|p| window_pin_toolbar(&p.id) == window)
+        {
+            pin.hide_toolbar();
+        }
+        if let Some(pin) = self
+            .capture
+            .pins
+            .iter()
+            .find(|p| window_pin(&p.id) == window)
+        {
+            let id = pin.id.clone();
+            self.pending_close.push(window_pin_toolbar(&id));
+            self.capture.close_pin(&id);
+        }
         if window == window_quick_ask() {
             self.quick_ask.pending_placement = None;
             self.quick_ask.file_dialog_open = false;
@@ -607,6 +714,7 @@ impl App for PopperApp {
     }
     fn update(&mut self, app: &mut AppControl<'_>) {
         if self.pending_quit {
+            self.capture.cancel_capture();
             app.quit();
             return;
         }
@@ -629,6 +737,36 @@ impl App for PopperApp {
         }
         for event in events {
             match event {
+                DesktopEvent::Capture | DesktopEvent::DemoCapture => {
+                    if let Err(e) =
+                        self.begin_capture(app, matches!(event, DesktopEvent::DemoCapture))
+                    {
+                        self.output_error(e);
+                    }
+                }
+                DesktopEvent::PastePin => {
+                    match self.capture.paste_pin_from_clipboard(&self.public_settings) {
+                        Ok(id) => self.open_pin(app, &id),
+                        Err(e) => self.output_error(e),
+                    }
+                }
+                DesktopEvent::RestorePin => match self.capture.restore_closed_pin() {
+                    Ok(id) => self.open_pin(app, &id),
+                    Err(e) => self.output_error(e),
+                },
+                DesktopEvent::TogglePins => {
+                    if self.capture.pins.is_empty() {
+                        continue;
+                    }
+                    self.capture.toggle_pins_visibility();
+                    self.sync_pin_visibility(app);
+                }
+                DesktopEvent::CaptureRejected => {
+                    self.diagnostics.capture_shortcut = Some("系统拒绝了截图快捷键注册".into())
+                }
+                DesktopEvent::PasteRejected => {
+                    self.diagnostics.paste_shortcut = Some("系统拒绝了贴图快捷键注册".into())
+                }
                 DesktopEvent::Settings => self.open(app, window_settings()),
                 DesktopEvent::Ask => {
                     self.quick_ask.pending_placement = Some(WindowPlacement::QuickAskOnPoint(
@@ -640,6 +778,7 @@ impl App for PopperApp {
                     self.sink.send(UiEvent::Selection(demo_selection()));
                 }
                 DesktopEvent::Quit => {
+                    self.capture.cancel_capture();
                     app.quit();
                     return;
                 }
@@ -660,6 +799,14 @@ impl App for PopperApp {
         }
         while let Ok(event) = self.rx.try_recv() {
             match event {
+                UiEvent::OpenPin(id) => self.open_pin(app, &id),
+                UiEvent::OpenQuickAsk => {
+                    self.quick_ask.pending_placement = Some(WindowPlacement::QuickAskOnPoint(
+                        platform::current_cursor_position(),
+                    ));
+                    self.open(app, window_quick_ask());
+                }
+                UiEvent::Selection(_) if self.capture.active.is_some() => continue,
                 UiEvent::Selection(SelectionEvent::Selection(p)) => self.select(app, p),
                 UiEvent::Selection(SelectionEvent::Dismiss(d)) => {
                     if self.toolbar.ask_expanded
@@ -714,7 +861,7 @@ impl App for PopperApp {
                     if Self::show_tray(&self.public_settings) {
                         self.desktop.set_tray_enabled(true, v, Some(app.waker()))
                     }
-                    if v && self.selection_monitor.is_none() {
+                    if v && self.selection_monitor.is_none() && self.capture.active.is_none() {
                         self.start_monitor()
                     }
                 }
@@ -837,6 +984,25 @@ impl App for PopperApp {
                 }
             }
         }
+        for pin in &self.capture.pins {
+            let bar = window_pin_toolbar(&pin.id);
+            if pin.interaction.closing {
+                app.request_close(window_pin(&pin.id));
+            } else if pin.toolbar_visible
+                && self.capture.pins_visible
+                && !app.windows().contains(&bar)
+            {
+                let (light, dark) = theme::themes(&self.public_settings);
+                app.open_window(bar, ui::pin_toolbar::options(pin).themes(light, dark));
+            } else if !pin.toolbar_visible && app.windows().contains(&bar) {
+                app.close_window(bar);
+            }
+        }
+        self.desktop.sync_pin_menu(
+            (!self.capture.pins.is_empty()).then_some(self.capture.pins_visible),
+            self.capture.has_closed_pin(),
+            self.diagnostics.trusted,
+        );
     }
     fn ui(&mut self, ui: &mut Ui<'_>) {
         if self.fonts.is_none() {
@@ -873,7 +1039,17 @@ impl App for PopperApp {
             return;
         }
         ui.column().w_fill().h_fill().children(|ui| {
-            if w == window_settings() {
+            if w == window_capture() {
+                capture::show(ui, self);
+            } else if let Some(index) = self
+                .capture
+                .pins
+                .iter()
+                .position(|p| w == window_pin(&p.id) || w == window_pin_toolbar(&p.id))
+            {
+                let toolbar = w == window_pin_toolbar(&self.capture.pins[index].id);
+                capture::show_pin(ui, self, index, toolbar);
+            } else if w == window_settings() {
                 ui::settings::show(ui, self)
             } else if w == window_quick_ask() {
                 platform::configure_floating_window(ui, false);
@@ -901,6 +1077,8 @@ impl App for PopperApp {
                     let notice = s.error.as_deref().and_then(ui::toolbar::notice);
                     self.open_settings_with_guidance(ui, Some("providers"), notice);
                 }
+            } else {
+                ui.close_window();
             }
         });
     }

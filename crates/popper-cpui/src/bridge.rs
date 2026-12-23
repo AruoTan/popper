@@ -8,6 +8,8 @@ use popper_core::{
 use std::sync::{Arc, mpsc::Sender};
 
 pub enum UiEvent {
+    OpenPin(String),
+    OpenQuickAsk,
     OutputError(String),
     ActionStream {
         window_label: String,

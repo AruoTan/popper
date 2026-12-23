@@ -1,0 +1,309 @@
+use cpui::{Bitmap, Color, Font, Painter, Path, Rect};
+use image::{ImageEncoder, Pixel, Rgba, RgbaImage};
+use popper_core::capture::{AnnotationTool, CaptureAnnotation, CaptureRect};
+use std::f32::consts::{FRAC_PI_6, TAU};
+
+pub fn parse_hex_color(hex: &str) -> [u8; 4] {
+    let value = hex.trim().trim_start_matches('#');
+    if value.len() == 6
+        && let Ok(rgb) = u32::from_str_radix(value, 16)
+    {
+        let [_, r, g, b] = rgb.to_be_bytes();
+        return [r, g, b, 255];
+    }
+    [255, 69, 69, 255]
+}
+
+pub fn to_cpui_color([r, g, b, a]: [u8; 4]) -> Color {
+    Color::hex(u32::from_be_bytes([0, r, g, b])).alpha(a as f32 / 255.)
+}
+
+pub fn rgba_to_bitmap(img: &RgbaImage) -> Result<Bitmap, String> {
+    Bitmap::from_rgba(img.width(), img.height(), img.as_raw().as_slice())
+        .ok_or_else(|| "截图位图尺寸无效".into())
+}
+
+pub fn crop_rgba(img: &RgbaImage, rect: CaptureRect) -> Result<RgbaImage, String> {
+    if !rect.valid_within(img.width(), img.height()) {
+        return Err("截图选区超出图像范围".into());
+    }
+    Ok(
+        image::imageops::crop_imm(img, rect.x as u32, rect.y as u32, rect.width, rect.height)
+            .to_image(),
+    )
+}
+
+pub fn encode_png(img: &RgbaImage) -> Result<Vec<u8>, String> {
+    if img.width() == 0 || img.height() == 0 {
+        return Err("无法编码空图像".into());
+    }
+    let mut bytes = Vec::new();
+    image::codecs::png::PngEncoder::new(&mut bytes)
+        .write_image(
+            img.as_raw(),
+            img.width(),
+            img.height(),
+            image::ExtendedColorType::Rgba8,
+        )
+        .map_err(|e| e.to_string())?;
+    Ok(bytes)
+}
+
+type Point = (f32, f32);
+
+enum Primitive<'a> {
+    Line(Point, Point),
+    Head(Point, Point, Point),
+    Text(Point, f32, &'a str),
+    Block(u32, u32, u32, u32),
+}
+
+// Geometry stays in physical image pixels until it reaches the preview painter.
+fn primitives(item: &CaptureAnnotation, bounds: (u32, u32), mut emit: impl FnMut(Primitive<'_>)) {
+    use Primitive::*;
+    let (Some(first), Some(last)) = (item.points.first(), item.points.last()) else {
+        return;
+    };
+    let a = (first.x as f32, first.y as f32);
+    let b = (last.x as f32, last.y as f32);
+    let width = item.width as f32;
+    match item.tool {
+        AnnotationTool::Rectangle => {
+            let c = (b.0, a.1);
+            let d = (a.0, b.1);
+            for (p, q) in [(a, c), (c, b), (b, d), (d, a)] {
+                emit(Line(p, q));
+            }
+        }
+        AnnotationTool::Ellipse => {
+            let rx = ((b.0 - a.0).abs() / 2.).max(0.5);
+            let ry = ((b.1 - a.1).abs() / 2.).max(0.5);
+            let steps = (TAU * rx.max(ry).sqrt()).ceil().clamp(16., 2048.) as u32;
+            let mut prev = ((a.0 + b.0) / 2. + rx, (a.1 + b.1) / 2.);
+            for i in 1..=steps {
+                let (sin, cos) = (TAU * i as f32 / steps as f32).sin_cos();
+                let next = ((a.0 + b.0) / 2. + rx * cos, (a.1 + b.1) / 2. + ry * sin);
+                emit(Line(prev, next));
+                prev = next;
+            }
+        }
+        AnnotationTool::Pen => {
+            let mut prev = a;
+            if item.points.len() == 1 {
+                emit(Line(a, a));
+            }
+            for p in item.points.iter().skip(1) {
+                let next = (p.x as f32, p.y as f32);
+                emit(Line(prev, next));
+                prev = next;
+            }
+        }
+        AnnotationTool::Arrow => {
+            emit(Line(a, b));
+            let angle = (b.1 - a.1).atan2(b.0 - a.0);
+            let head = (width * 4.).max(10.);
+            let wing = |t: f32| (b.0 - head * t.cos(), b.1 - head * t.sin());
+            emit(Head(b, wing(angle - FRAC_PI_6), wing(angle + FRAC_PI_6)));
+        }
+        AnnotationTool::Text => {
+            let size = (width * 6.).max(14.);
+            for (i, line) in item
+                .text
+                .as_deref()
+                .unwrap_or_default()
+                .split('\n')
+                .enumerate()
+            {
+                if !line.is_empty() {
+                    emit(Text((a.0, a.1 + i as f32 * size * 1.3), size, line));
+                }
+            }
+        }
+        AnnotationTool::Mosaic => {
+            let block = (width * 4.).max(8.).round() as u32;
+            let right = (a.0.max(b.0).ceil() as u32).min(bounds.0);
+            let bottom = (a.1.max(b.1).ceil() as u32).min(bounds.1);
+            for y in (a.1.min(b.1) as u32..bottom).step_by(block as usize) {
+                for x in (a.0.min(b.0) as u32..right).step_by(block as usize) {
+                    emit(Block(x, y, block.min(right - x), block.min(bottom - y)));
+                }
+            }
+        }
+    }
+}
+
+fn average(img: &RgbaImage, x: u32, y: u32, w: u32, h: u32) -> [u8; 4] {
+    let mut sum = [0u64; 4];
+    for j in y..y + h {
+        for i in x..x + w {
+            for (total, value) in sum.iter_mut().zip(img.get_pixel(i, j).0) {
+                *total += u64::from(value);
+            }
+        }
+    }
+    sum.map(|n| (n / (u64::from(w) * u64::from(h))) as u8)
+}
+
+pub fn paint_annotations(
+    painter: &mut Painter<'_>,
+    base: &RgbaImage,
+    items: &[CaptureAnnotation],
+    scale: f32,
+    origin: Point,
+) {
+    let at = |(x, y): Point| (origin.0 + x * scale, origin.1 + y * scale);
+    for item in items {
+        let color = to_cpui_color(parse_hex_color(&item.color));
+        let width = item.width as f32 * scale;
+        primitives(item, base.dimensions(), |p| match p {
+            Primitive::Line(a, b) if a == b => {
+                let (x, y) = at(a);
+                painter.rounded(
+                    Rect::new(x - width / 2., y - width / 2., width, width),
+                    width / 2.,
+                    color,
+                );
+            }
+            Primitive::Line(a, b) => painter.line(at(a), at(b), width, color),
+            Primitive::Head(a, b, c) => {
+                let (a, b, c) = (at(a), at(b), at(c));
+                let mut path = Path::new();
+                path.move_to(a.0, a.1)
+                    .line_to(b.0, b.1)
+                    .line_to(c.0, c.1)
+                    .close();
+                painter.fill_path(&path, cpui::FillRule::NonZero, color);
+            }
+            Primitive::Text(pos, size, line) => {
+                painter.text(Font::ui(size * scale), at(pos), line, color)
+            }
+            Primitive::Block(x, y, w, h) => {
+                let pos = at((x as f32, y as f32));
+                painter.rect(
+                    Rect::new(pos.0, pos.1, w as f32 * scale, h as f32 * scale),
+                    to_cpui_color(average(base, x, y, w, h)),
+                );
+            }
+        });
+    }
+}
+
+// Scan only the strip around a segment, including its two round caps.
+fn stroke(img: &mut RgbaImage, a: Point, b: Point, r: f32, color: Rgba<u8>) {
+    let r = r + 0.5; // Include the half-pixel antialias fringe.
+    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+    let len2 = dx * dx + dy * dy;
+    let x_at = |y: f32| a.0 + dx * ((y - a.1) / dy).clamp(0., 1.);
+    let bottom = ((a.1.max(b.1) + r).ceil() as u32).min(img.height());
+    for y in (a.1.min(b.1) - r) as u32..bottom {
+        let py = y as f32 + 0.5;
+        let (x0, x1) = if dy == 0. {
+            (a.0, b.0)
+        } else {
+            (x_at(py - r), x_at(py + r))
+        };
+        let right = ((x0.max(x1) + r).ceil() as u32).min(img.width());
+        for x in (x0.min(x1) - r) as u32..right {
+            let (u, v) = (x as f32 + 0.5 - a.0, py - a.1);
+            let t = if len2 == 0. {
+                0.
+            } else {
+                ((u * dx + v * dy) / len2).clamp(0., 1.)
+            };
+            let coverage = r - (u - dx * t).hypot(v - dy * t);
+            if coverage >= 1. {
+                img.put_pixel(x, y, color);
+            } else if coverage > 0. {
+                let mut ink = color;
+                ink[3] = (255. * coverage).round() as u8;
+                img.get_pixel_mut(x, y).blend(&ink);
+            }
+        }
+    }
+}
+
+fn triangle(img: &mut RgbaImage, a: Point, b: Point, c: Point, color: Rgba<u8>) {
+    let right = (a.0.max(b.0).max(c.0).ceil() as u32).min(img.width());
+    let bottom = (a.1.max(b.1).max(c.1).ceil() as u32).min(img.height());
+    for y in a.1.min(b.1).min(c.1) as u32..bottom {
+        for x in a.0.min(b.0).min(c.0) as u32..right {
+            if [(a, b), (b, c), (c, a)].iter().all(|&(p, q)| {
+                (q.0 - p.0) * (y as f32 + 0.5 - p.1) >= (q.1 - p.1) * (x as f32 + 0.5 - p.0)
+            }) {
+                img.put_pixel(x, y, color);
+            }
+        }
+    }
+}
+
+// Use CPUI's own font fallback for exported text, including CJK. Read only
+// coverage from the transparent target to avoid premultiplying the ink twice.
+struct TextMask {
+    pos: Point,
+    size: f32,
+    line: String,
+}
+
+impl cpui::App for TextMask {
+    fn ui(&mut self, ui: &mut cpui::Ui<'_>) {
+        ui.canvas(cpui::Sizing::FILL, cpui::Sizing::FILL)
+            .paint(|p| {
+                p.text(
+                    Font::ui(self.size),
+                    self.pos,
+                    &self.line,
+                    Color::hex(0xffffff),
+                );
+            });
+    }
+}
+
+fn draw_text(img: &mut RgbaImage, pos: Point, size: f32, line: &str, color: Rgba<u8>) {
+    let x = pos.0 as u32;
+    let y = pos.1 as u32;
+    if x >= img.width() || y >= img.height() || pos.1 + size * 2. <= 0. {
+        return;
+    }
+    let w = img.width() - x;
+    let h = (img.height() - y).min((size * 2.).ceil() as u32);
+    let Ok(mut target) = cpui::Offscreen::new_transparent(w as f32, h as f32, 1.) else {
+        return;
+    };
+    let mut mask = TextMask {
+        pos: (pos.0 - x as f32, pos.1 - y as f32),
+        size,
+        line: line.into(),
+    };
+    cpui::Context::new(cpui::Theme::light()).frame(&mut target, &mut mask);
+    for (row, pixels) in target.snapshot().pixels.chunks(w as usize).enumerate() {
+        for (col, pixel) in pixels.iter().enumerate() {
+            let mut ink = color;
+            ink[3] = (pixel >> 24) as u8;
+            if ink[3] != 0 {
+                img.get_pixel_mut(x + col as u32, y + row as u32)
+                    .blend(&ink);
+            }
+        }
+    }
+}
+
+pub fn render_scene_rgba(base: &RgbaImage, items: &[CaptureAnnotation]) -> RgbaImage {
+    let mut img = base.clone();
+    for item in items {
+        let color = Rgba(parse_hex_color(&item.color));
+        primitives(item, base.dimensions(), |p| match p {
+            Primitive::Line(a, b) => stroke(&mut img, a, b, item.width as f32 / 2., color),
+            Primitive::Head(a, b, c) => triangle(&mut img, a, b, c, color),
+            Primitive::Text(pos, size, line) => draw_text(&mut img, pos, size, line, color),
+            Primitive::Block(x, y, w, h) => {
+                let pixel = Rgba(average(&img, x, y, w, h));
+                for j in y..y + h {
+                    for i in x..x + w {
+                        img.put_pixel(i, j, pixel);
+                    }
+                }
+            }
+        });
+    }
+    img
+}

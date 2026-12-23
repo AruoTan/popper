@@ -20,7 +20,7 @@ pub struct SettingsUiState {
     action_search: String,
     auto_start: Option<bool>,
     pub(crate) recording_shortcut: Option<ShortcutTarget>,
-    capture: Option<CaptureSettings>,
+    capture_color: Option<String>,
     confirm: Option<String>,
     pub status: String,
     pub(crate) provider: ProviderForm,
@@ -36,6 +36,7 @@ impl SettingsUiState {
         self.provider = ProviderForm::default();
         self.recording_shortcut = None;
         self.auto_start = None;
+        self.capture_color = None;
         self.token.clear();
         self.filter_app_id.clear();
         self.filter_app_name.clear();
@@ -110,7 +111,7 @@ fn settings_content(ui: &mut Ui<'_>, a: &mut PopperApp) {
         ui.close_dialog("action-editor");
         a.settings_ui.section = match f.as_str() {
             "actions" | "result" | "filter" => Actions,
-            "screen" => Screen,
+            "screen" | "capture" => Screen,
             "translate" | "language" => Language,
             _ => General,
         };
@@ -185,13 +186,16 @@ fn settings_content(ui: &mut Ui<'_>, a: &mut PopperApp) {
                 .py(14)
                 .gap(4)
                 .children(|ui| {
-                    for (section, icon, title) in [
-                        (General, IconName::Settings, "通用"),
-                        (Actions, IconName::Zap, "动作"),
-                        (Language, IconName::Globe, "语言"),
-                        (Screen, IconName::Monitor, "屏幕"),
+                    for (section, page, icon, title) in [
+                        (General, ActionPage::Actions, IconName::Settings, "通用"),
+                        (Language, ActionPage::Actions, IconName::Globe, "语言"),
+                        (Actions, ActionPage::Actions, IconName::Zap, "划词动作"),
+                        (Actions, ActionPage::Result, IconName::Monitor, "动作浮窗"),
+                        (Actions, ActionPage::Filter, IconName::Search, "应用过滤"),
+                        (Screen, ActionPage::Actions, IconName::Edit, "截图"),
                     ] {
-                        let active = section == a.settings_ui.section;
+                        let active = section == a.settings_ui.section
+                            && (section != Actions || page == a.settings_ui.page);
                         let row = ui.row().w_fill().px(12).py(8).gap(8).rounded_full();
                         let row = if active {
                             row.bg(active_bg)
@@ -213,6 +217,7 @@ fn settings_content(ui: &mut Ui<'_>, a: &mut PopperApp) {
                         if response.clicked() && !active {
                             a.settings_ui.close();
                             a.settings_ui.section = section;
+                            a.settings_ui.page = page;
                         }
                     }
                     ui.spacer();
@@ -276,7 +281,7 @@ fn settings_content(ui: &mut Ui<'_>, a: &mut PopperApp) {
                             }
                         }
                     }
-                    ui.key(a.settings_ui.section, |ui| {
+                    ui.key((a.settings_ui.section, a.settings_ui.page), |ui| {
                         ui.scroll().w_fill().h_fill().children(|ui| {
                             ui.row().w_fill().gap(0).children(|ui| {
                                 ui.spacer();
@@ -428,7 +433,7 @@ fn search_results(ui: &mut Ui<'_>, s: &mut SettingsUiState, width: f32) {
             ),
             (
                 "贴图",
-                "pin paste shortcut hotkey 快捷键 将剪切板首张图片贴在屏幕上",
+                "pin paste shortcut hotkey 快捷键 将剪贴板首张图片贴在屏幕上",
                 Screen,
                 ActionPage::Actions,
             ),
@@ -597,6 +602,43 @@ fn format_shortcut(value: &str) -> String {
         .join(" + ")
 }
 
+#[cfg(windows)]
+fn key_down(key: windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY) -> bool {
+    unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(key.0.into()) < 0 }
+}
+
+#[cfg(windows)]
+fn windows_key_down() -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::*;
+    key_down(VK_LWIN) || key_down(VK_RWIN)
+}
+
+#[cfg(windows)]
+fn snapshot_edge(ui: &mut Ui<'_>, target: ShortcutTarget) -> Option<String> {
+    use windows::Win32::UI::Input::KeyboardAndMouse::*;
+    ui.request_repaint_after(std::time::Duration::from_millis(8));
+    let down = key_down(VK_SNAPSHOT);
+    let id = ("snapshot-down", target);
+    let previous = ui.local(id, || false);
+    ui.local_mut(id, || false, |v| *v = down);
+    if !down || previous {
+        return None;
+    }
+    let mut value = String::new();
+    for (held, name) in [
+        (key_down(VK_CONTROL), "Control+"),
+        (key_down(VK_MENU), "Alt+"),
+        (key_down(VK_SHIFT), "Shift+"),
+        (windows_key_down(), "Super+"),
+    ] {
+        if held {
+            value.push_str(name);
+        }
+    }
+    value.push_str("PrintScreen");
+    Some(value)
+}
+
 fn shortcut_field(
     ui: &mut Ui<'_>,
     label: &str,
@@ -604,13 +646,22 @@ fn shortcut_field(
     recording: &mut Option<ShortcutTarget>,
     value: &mut String,
     status: &mut String,
+    error: Option<&str>,
 ) -> bool {
     use cpui::{Color, Key, Rect};
     if *recording != Some(target) {
         let t = ui.theme();
         let key = ("shortcut-hover", target);
         let was_hovered = ui.local(key, || false);
-        let border = if was_hovered {
+        let bg = if error.is_some() {
+            t.surface
+                .mix(t.danger, if t.is_dark() { 0.14 } else { 0.07 })
+        } else {
+            t.surface
+        };
+        let border = if error.is_some() {
+            t.danger
+        } else if was_hovered {
             t.border_strong
         } else {
             t.border
@@ -622,7 +673,7 @@ fn shortcut_field(
                 .px(12)
                 .gap(8)
                 .items_center()
-                .bg_surface()
+                .bg(bg)
                 .rounded(t.radius)
                 .children_with_response(|ui| {
                     if value.is_empty() {
@@ -632,15 +683,29 @@ fn shortcut_field(
                     }
                     ui.icon(IconName::Edit)
                         .size(14)
-                        .text_color(t.muted_foreground);
+                        .text_color(if error.is_some() {
+                            t.danger
+                        } else {
+                            t.muted_foreground
+                        });
                 })
         });
+        if let Some(err) = error {
+            ui.tooltip(&response, err);
+        }
         if response.hovered() != was_hovered {
             ui.local_mut(key, || false, |v| *v = response.hovered());
             ui.request_repaint();
         }
         if response.clicked() {
             *recording = Some(target);
+            #[cfg(windows)]
+            ui.local_mut(
+                ("snapshot-down", target),
+                || false,
+                |v| *v = key_down(windows::Win32::UI::Input::KeyboardAndMouse::VK_SNAPSHOT),
+            );
+            ui.request_repaint();
             status.clear();
         }
 
@@ -697,19 +762,23 @@ fn shortcut_field(
     if *recording != Some(target) {
         return false;
     }
-    let escape = ui
-        .input()
-        .shortcuts
-        .iter()
-        .find(|s| s.key == KeyCode::Named(Key::Escape));
-    let clear = match escape {
-        Some(s) => s.mods == Default::default(),
+    let key = ui.input().shortcuts.first().copied();
+    #[cfg(windows)]
+    let key = key.map(|mut key| {
+        key.mods.cmd |= windows_key_down();
+        key
+    });
+    #[cfg(windows)]
+    let snapshot = snapshot_edge(ui, target);
+    #[cfg(not(windows))]
+    let snapshot = None;
+    let clear = match key {
+        Some(s) => s.key == KeyCode::Named(Key::Escape) && s.mods == Default::default(),
         None => ui.take_key(Key::Escape),
     };
     let next = if clear {
         String::new()
-    } else if let Some(key) = ui.input().shortcuts.first().copied() {
-        let next = record(key);
+    } else if let Some(next) = snapshot.or_else(|| key.map(record)) {
         if !popper_core::quick_ask::valid_shortcut(&next) {
             *status = "请使用修饰键与按键组合，或按 F1–F12".into();
             return false;
@@ -737,6 +806,7 @@ fn shortcut(ui: &mut Ui<'_>, a: &mut PopperApp) {
         &mut st.recording_shortcut,
         &mut value,
         &mut st.status,
+        a.diagnostics.shortcut.as_deref(),
     ) {
         a.apply_settings_update(
             ui,
@@ -745,9 +815,6 @@ fn shortcut(ui: &mut Ui<'_>, a: &mut PopperApp) {
                 ..Default::default()
             },
         );
-    }
-    if let Some(err) = &a.diagnostics.shortcut {
-        ui.text(err).text_sm().w_fill();
     }
 }
 fn result(ui: &mut Ui<'_>, a: &mut PopperApp) {
@@ -820,54 +887,56 @@ fn capsule_button(ui: &mut Ui<'_>, label: &str, primary: bool) -> bool {
         },
     )
 }
+fn capture_hex(value: &str) -> Option<&str> {
+    let hex = value.strip_prefix('#').unwrap_or(value);
+    (hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit())).then_some(hex)
+}
+
 fn screen(ui: &mut Ui<'_>, a: &mut PopperApp) {
     use cpui::Color;
-    let bg = Color::hex(if ui.theme().is_dark() {
-        0x242934
-    } else {
-        0xeaeef4
-    });
-    ui.row()
-        .w_fill()
-        .bg(bg)
-        .rounded(10)
-        .px(14)
-        .py(11)
-        .gap(8)
-        .children(|ui| {
-            ui.icon(IconName::Info).size(16.);
-            ui.text("CPUI 版屏幕捕捉与贴图将在 Phase 2 接入。现在可以预先保存截图与标注配置。")
-                .text_sm()
-                .w_fill();
-        });
+    heading(
+        ui,
+        "截图与贴图",
+        "修改后立即生效。录入时按 Esc 可清空快捷键。",
+    );
     let st = &mut a.settings_ui;
-    let c = st
-        .capture
-        .get_or_insert_with(|| a.public_settings.capture.clone());
+    let mut next = a.public_settings.capture.clone();
+    let defaults = CaptureSettings::default();
+    let mut shortcut_changed = false;
     card(ui, |ui| {
-        for (target, title, detail, input) in [
+        for (target, title, detail, input, saved, diagnostic) in [
             (
                 ShortcutTarget::Capture,
                 "截图",
                 "启动屏幕区域截图",
-                &mut c.shortcut,
+                &mut next.shortcut,
+                &a.public_settings.capture.shortcut,
+                &a.diagnostics.capture_shortcut,
             ),
             (
                 ShortcutTarget::Paste,
                 "贴图",
-                "将剪切板首张图片贴在屏幕上",
-                &mut c.paste_shortcut,
+                "将剪贴板首张图片贴在屏幕上",
+                &mut next.paste_shortcut,
+                &a.public_settings.capture.paste_shortcut,
+                &a.diagnostics.paste_shortcut,
             ),
         ] {
             setting(ui, title, detail, |ui| {
-                ui.column().w(284).children(|ui| {
-                    shortcut_field(
+                ui.row().w(284).children(|ui| {
+                    let error = if input == saved {
+                        diagnostic.as_deref()
+                    } else {
+                        None
+                    };
+                    shortcut_changed |= shortcut_field(
                         ui,
                         "快捷键",
                         target,
                         &mut st.recording_shortcut,
                         input,
                         &mut st.status,
+                        error,
                     );
                 });
             });
@@ -875,50 +944,77 @@ fn screen(ui: &mut Ui<'_>, a: &mut PopperApp) {
         }
         setting(
             ui,
-            "默认标注颜色",
+            "标注颜色",
             "画笔、文本和框选的初始标注颜色",
             |ui| {
                 const COLORS: [&str; 6] = [
                     "#FF3B30", "#FF9500", "#FFCC00", "#34C759", "#007AFF", "#AF52DE",
                 ];
-                let hex = c.color.trim().trim_start_matches('#');
-                let dot = if hex.len() == 6 {
-                    u32::from_str_radix(hex, 16).ok().map(Color::hex)
-                } else {
-                    None
-                };
-                let color = dot.unwrap_or(ui.theme().muted_foreground);
-                ui.row()
-                    .rounded_full()
-                    .bg_muted()
-                    .px(10)
-                    .py(3)
-                    .gap(6)
-                    .children(|ui| {
-                        ui.row()
-                            .w(14)
-                            .h(14)
-                            .rounded_full()
-                            .bg(color)
-                            .children(|_| {});
-                        theme::framed_input(ui, "highlight-color", Some(100.), |ui| {
-                            ui.text_input(&mut c.color).unframed().w_fill().response()
+                ui.row().items_center().gap(8).children(|ui| {
+                    if ui
+                        .button("还原")
+                        .icon(IconName::Undo)
+                        .icon_only()
+                        .ghost()
+                        .tooltip("还原默认颜色")
+                        .disabled(next.color.eq_ignore_ascii_case(&defaults.color))
+                        .clicked()
+                    {
+                        next.color.clone_from(&defaults.color);
+                        st.capture_color = None;
+                    }
+                    let mut draft = st
+                        .capture_color
+                        .clone()
+                        .unwrap_or_else(|| next.color.clone());
+                    let color = capture_hex(&draft)
+                        .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+                        .map(Color::hex)
+                        .unwrap_or(ui.theme().muted_foreground);
+                    ui.row()
+                        .rounded_full()
+                        .bg_muted()
+                        .px(10)
+                        .py(3)
+                        .gap(6)
+                        .children(|ui| {
+                            ui.row()
+                                .w(14)
+                                .h(14)
+                                .rounded_full()
+                                .bg(color)
+                                .children(|_| {});
+                            let edited =
+                                theme::framed_input(ui, "highlight-color", Some(100.), |ui| {
+                                    ui.text_input(&mut draft).unframed().w_fill().response()
+                                })
+                                .changed();
+                            if edited {
+                                if let Some(hex) = capture_hex(&draft) {
+                                    let color = format!("#{hex}");
+                                    if !color.eq_ignore_ascii_case(&next.color) {
+                                        next.color = color;
+                                    }
+                                }
+                                st.capture_color = Some(draft);
+                            }
                         });
-                    });
-                if ui
-                    .button("切换预设颜色")
-                    .tooltip("切换预设颜色")
-                    .icon(IconName::Palette)
-                    .icon_only()
-                    .ghost()
-                    .clicked()
-                {
-                    let next = COLORS
-                        .iter()
-                        .position(|v| v.eq_ignore_ascii_case(&c.color))
-                        .map_or(0, |i| (i + 1) % COLORS.len());
-                    c.color = COLORS[next].into();
-                }
+                    if ui
+                        .button("切换预设颜色")
+                        .tooltip("切换预设颜色")
+                        .icon(IconName::Palette)
+                        .icon_only()
+                        .ghost()
+                        .clicked()
+                    {
+                        let index = COLORS
+                            .iter()
+                            .position(|v| v.eq_ignore_ascii_case(&next.color))
+                            .map_or(0, |i| (i + 1) % COLORS.len());
+                        next.color = COLORS[index].into();
+                        st.capture_color = None;
+                    }
+                });
             },
         );
         ui.separator();
@@ -927,27 +1023,63 @@ fn screen(ui: &mut Ui<'_>, a: &mut PopperApp) {
             "默认线宽",
             "画笔与形状标注的默认线条宽度",
             |ui| {
-                ui.slider(&mut c.line_width, 1..=12).w(160);
-                ui.text(format!("{} px", c.line_width));
+                ui.row().items_center().gap(10).children(|ui| {
+                    let width = &mut next.line_width;
+                    if ui
+                        .button("还原")
+                        .icon(IconName::Undo)
+                        .icon_only()
+                        .ghost()
+                        .tooltip("还原默认线宽")
+                        .disabled(*width == defaults.line_width)
+                        .clicked()
+                    {
+                        *width = defaults.line_width;
+                    }
+                    ui.text(format!("{width} px")).tabular_nums(true);
+                    ui.row()
+                        .bg_surface()
+                        .bordered()
+                        .rounded(8)
+                        .gap(0)
+                        .items_center()
+                        .children(|ui| {
+                            if ui
+                                .button("减小线宽")
+                                .icon(IconName::Minus)
+                                .icon_only()
+                                .ghost()
+                                .w(44)
+                                .disabled(*width <= 1)
+                                .clicked()
+                            {
+                                *width = width.saturating_sub(1).max(1);
+                            }
+                            ui.vertical_separator();
+                            if ui
+                                .button("增大线宽")
+                                .icon(IconName::Plus)
+                                .icon_only()
+                                .ghost()
+                                .w(44)
+                                .disabled(*width >= 12)
+                                .clicked()
+                            {
+                                *width = width.saturating_add(1).min(12);
+                            }
+                        });
+                });
             },
         );
     });
-    let (reset, save) = ui.row().w_fill().gap(10).children(|ui| {
-        ui.spacer();
-        (
-            capsule_button(ui, "还原", false),
-            capsule_button(ui, "保存屏幕设置", true),
-        )
-    });
-    let update = SettingsUpdate {
-        capture: Some(c.clone()),
-        ..Default::default()
-    };
-    if reset || save {
-        st.recording_shortcut = None;
-    }
-    if reset || (save && a.apply_settings_update(ui, update)) {
-        a.settings_ui.capture = None;
+    if shortcut_changed || next != a.public_settings.capture {
+        a.apply_settings_update(
+            ui,
+            SettingsUpdate {
+                capture: Some(next),
+                ..Default::default()
+            },
+        );
     }
 }
 fn translate(ui: &mut Ui<'_>, a: &mut PopperApp) {
@@ -1234,7 +1366,6 @@ fn filter(ui: &mut Ui<'_>, a: &mut PopperApp) {
     }
     let mut changed = false;
     ui.column().w_fill().gap(10).children(|ui| {
-        ui.text("应用过滤").font_semibold();
         card(ui, |ui| {
             ui.row().w_fill().px(16).py(10).children(|ui| {
                 ui.text("过滤模式").font_semibold();
@@ -1681,6 +1812,11 @@ fn model_select(
 }
 
 fn actions(ui: &mut Ui<'_>, a: &mut PopperApp) {
+    match a.settings_ui.page {
+        ActionPage::Result => return card(ui, |ui| result(ui, a)),
+        ActionPage::Filter => return filter(ui, a),
+        ActionPage::Actions => {}
+    }
     let mut choices = vec![(DefaultAiModel::default(), "未指定".to_string())];
     for p in &a.public_settings.providers {
         for m in &p.models {
@@ -1694,8 +1830,6 @@ fn actions(ui: &mut Ui<'_>, a: &mut PopperApp) {
         }
     }
 
-    let t = ui.theme();
-    let p = theme::palette(ui);
     card(ui, |ui| {
         ui.row().w_fill().px(16).py(10).gap(8).children(|ui| {
             ui.text("快捷提问").font_semibold();
@@ -1735,43 +1869,7 @@ fn actions(ui: &mut Ui<'_>, a: &mut PopperApp) {
                 });
             });
     });
-    let track = cpui::Color::hex(if t.is_dark() { 0x232730 } else { 0xeceef2 });
-    ui.row()
-        .w_fill()
-        .p(3)
-        .gap(3)
-        .rounded(10)
-        .bg(track)
-        .children(|ui| {
-            for (page, title) in [
-                (ActionPage::Actions, "划词动作"),
-                (ActionPage::Result, "动作浮窗"),
-                (ActionPage::Filter, "应用过滤"),
-            ] {
-                let selected = a.settings_ui.page == page;
-                let tab = ui.row().w_fill().justify_center().py(6).rounded(8);
-                let tab = if selected {
-                    tab.bg_surface().shadow_sm()
-                } else {
-                    tab.hover(|s| s.bg(p.hover_bg))
-                };
-                let (_, response) = tab.children_with_response(|ui| {
-                    ui.text(title).font_medium().text_color(if selected {
-                        t.accent
-                    } else {
-                        t.muted_foreground
-                    });
-                });
-                if response.clicked() {
-                    a.settings_ui.page = page;
-                }
-            }
-        });
-    ui.key(a.settings_ui.page, |ui| match a.settings_ui.page {
-        ActionPage::Result => card(ui, |ui| result(ui, a)),
-        ActionPage::Filter => filter(ui, a),
-        ActionPage::Actions => action_list(ui, a, choices),
-    });
+    action_list(ui, a, choices);
 }
 fn action_list(ui: &mut Ui<'_>, a: &mut PopperApp, mut choices: Vec<(DefaultAiModel, String)>) {
     let mut list = a.public_settings.actions.clone();

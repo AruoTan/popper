@@ -845,3 +845,26 @@ fn paste_selection() -> bool {
             .status()
             .is_ok_and(|s| s.success())
 }
+
+pub fn capture_window_options(
+    bounds: popper_core::capture::CaptureRect,
+    scale: f64,
+) -> cpui::Options {
+    let scale = scale as f32;
+    base("屏幕截图")
+        .always_on_top(true)
+        .decorations(false)
+        .resizable(false)
+        .position(bounds.x as f32 / scale, bounds.y as f32 / scale)
+        .size(bounds.width as f32 / scale, bounds.height as f32 / scale)
+}
+
+pub fn pin_window_options(bounds: popper_core::capture::CaptureRect, top: bool) -> cpui::Options {
+    base("浮动贴图")
+        .always_on_top(top)
+        .position(bounds.x as f32, bounds.y as f32)
+        .size(
+            bounds.width.clamp(320, 900) as f32,
+            bounds.height.clamp(160, 640) as f32 + 52.,
+        )
+}

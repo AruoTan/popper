@@ -1,5 +1,10 @@
+pub mod capture;
 mod icons;
+pub mod pin;
+pub mod pin_toolbar;
 pub mod quick_ask;
+pub mod recording;
 pub mod result;
+pub mod scroll_capture;
 pub mod settings;
 pub mod toolbar;

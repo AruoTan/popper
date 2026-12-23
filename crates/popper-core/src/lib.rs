@@ -2,6 +2,7 @@ pub mod action_sink;
 pub mod actions;
 pub mod app_paths;
 pub mod atomic_file;
+pub mod capture;
 pub mod clipboard;
 pub mod dictionary;
 pub mod dsh_transport;
