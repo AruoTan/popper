@@ -65,6 +65,8 @@ pub struct PopperApp {
     pub actions_enabled: bool,
     pub toolbar: ToolbarState,
     pub(crate) result_sessions: VecDeque<ResultSessionState>,
+    fonts: Option<cpui::FontSystem>,
+    theme: Option<cpui::Theme>,
     pending_close: Vec<Window>,
     pub settings_ui: ui::settings::SettingsUiState,
     pub settings_focus: Option<String>,
@@ -127,6 +129,8 @@ impl PopperApp {
             toolbar: ToolbarState::default(),
             headless_sessions: Vec::new(),
             result_sessions: VecDeque::new(),
+            fonts: None,
+            theme: None,
             pending_close: vec![],
             settings_ui: Default::default(),
             settings_focus: None,
@@ -457,9 +461,11 @@ impl PopperApp {
             && let Some(old) = self.result_sessions.pop_front()
         {
             self.actions.clear_session(&old.session_id);
-            // Ui can only close its own window. Dispatch other closes through AppControl.
-            self.pending_close.push(window_result(&old.session_id));
-            ui.request_repaint();
+            if !old.pending_window_open {
+                // Ui can only close its own window. Dispatch other closes through AppControl.
+                self.pending_close.push(window_result(&old.session_id));
+                ui.request_repaint();
+            }
         }
         let action_name = self
             .settings
@@ -472,14 +478,21 @@ impl PopperApp {
         let pinned = self.public_settings.result.default_pinned;
         let (light, dark) = theme::themes(&self.public_settings);
         let result = &self.public_settings.result;
-        let size = result
-            .last_size
-            .as_ref()
-            .filter(|_| result.remember_size)
-            .map(|s| (s.width as f32, s.height as f32))
-            .unwrap_or((520., 440.));
-        let options =
-            platform::result_window_options(&action_name, pinned, size).themes(light, dark);
+        let is_dictionary = self
+            .actions
+            .dictionary_snapshot(&id)
+            .is_some_and(|d| d.mode == "dictionary");
+        let remembered = result.last_size.as_ref().filter(|_| result.remember_size);
+        let size = if is_dictionary {
+            (
+                ui::result::DICT_TWO_COL_MIN_WIDTH + ui::result::DICT_OUTER_CHROME,
+                remembered.map_or(480.0, |s| (s.height as f32).max(480.0)),
+            )
+        } else {
+            remembered
+                .map(|s| (s.width as f32, s.height as f32))
+                .unwrap_or((520., 440.))
+        };
         let (selected_provider_id, selected_model_id) =
             ready.route.map(|r| (r.provider_id, r.model_id)).unzip();
         let mut state = ResultSessionState {
@@ -509,9 +522,62 @@ impl PopperApp {
         };
         state.init_from_turns(ready.conversation);
         state.sync(&self.actions);
+        if state.dictionary_loading_without_entry() {
+            state.pending_window_open = true;
+            self.result_sessions.push_back(state);
+            return Ok(id);
+        }
+        if is_dictionary {
+            let d = state.dictionary.as_ref();
+            state.last_known_size.0 = ui::result::dictionary_window_width(
+                ui.font_system(),
+                &ui.theme(),
+                d.and_then(|d| d.entry.as_ref()),
+            );
+            state.auto_sized_generation =
+                d.filter(|d| d.entry.is_some()).map(|d| d.query_generation);
+        }
+        let options =
+            platform::result_window_options(&state.action_name, pinned, state.last_known_size)
+                .themes(light, dark);
         self.result_sessions.push_back(state);
         ui.open_window(window_result(&id), options);
         Ok(id)
+    }
+
+    fn sync_result(&mut self, app: &mut AppControl<'_>, session_id: &str, window_label: &str) {
+        let Some(s) = self
+            .result_sessions
+            .iter_mut()
+            .find(|s| s.session_id == session_id && s.window_label == window_label)
+        else {
+            return;
+        };
+        s.sync(&self.actions);
+        if !s.pending_window_open || s.dictionary_loading_without_entry() {
+            return;
+        }
+        s.pending_window_open = false;
+        let (light, dark) = theme::themes(&self.public_settings);
+        if let Some(d) = s.dictionary.as_ref().filter(|d| d.mode == "dictionary") {
+            if self.fonts.is_none() {
+                self.fonts = cpui::FontSystem::new(&cpui::FontSet::default()).ok();
+            }
+            s.last_known_size.0 = self.fonts.as_ref().map_or(
+                ui::result::DICT_TWO_COL_MIN_WIDTH + ui::result::DICT_OUTER_CHROME,
+                |fonts| {
+                    ui::result::dictionary_window_width(
+                        fonts,
+                        self.theme.as_ref().unwrap_or(&light),
+                        d.entry.as_ref(),
+                    )
+                },
+            );
+            s.auto_sized_generation = d.entry.as_ref().map(|_| d.query_generation);
+        }
+        let options = platform::result_window_options(&s.action_name, s.pinned, s.last_known_size)
+            .themes(light, dark);
+        app.open_window(window_result(&s.session_id), options);
     }
 }
 impl App for PopperApp {
@@ -658,21 +724,13 @@ impl App for PopperApp {
                     window_label,
                 } => {
                     self.sync_headless(&event.session_id, &window_label);
-                    if let Some(s) = self.result_sessions.iter_mut().find(|s| {
-                        s.session_id == event.session_id && s.window_label == window_label
-                    }) {
-                        s.sync(&self.actions);
-                    }
+                    self.sync_result(app, &event.session_id, &window_label);
                 }
                 UiEvent::Dictionary {
                     snapshot,
                     window_label,
                 } => {
-                    if let Some(s) = self.result_sessions.iter_mut().find(|s| {
-                        s.session_id == snapshot.session_id && s.window_label == window_label
-                    }) {
-                        s.sync(&self.actions);
-                    }
+                    self.sync_result(app, &snapshot.session_id, &window_label);
                 }
                 UiEvent::AudioReady {
                     session_id,
@@ -729,10 +787,21 @@ impl App for PopperApp {
                         .find(|s| s.session_id == session_id)
                     {
                         s.eudic_loading = false;
+                        let adding_book = s.adding_book.take();
                         if s.adding_generation.take()
                             == s.dictionary.as_ref().map(|d| d.query_generation)
                         {
-                            s.eudic_status = Some(result.err().unwrap_or_else(|| "已收藏".into()));
+                            match result {
+                                Ok(()) => {
+                                    if let Some(book_id) = adding_book {
+                                        if !s.eudic_collected_books.contains(&book_id) {
+                                            s.eudic_collected_books.push(book_id);
+                                        }
+                                    }
+                                    s.eudic_status = None;
+                                }
+                                Err(e) => s.eudic_status = Some(e),
+                            }
                         }
                     }
                 }
@@ -770,6 +839,9 @@ impl App for PopperApp {
         }
     }
     fn ui(&mut self, ui: &mut Ui<'_>) {
+        if self.fonts.is_none() {
+            self.fonts = Some(ui.font_system().clone());
+        }
         let current = ui.theme();
         if (current.font_size - self.public_settings.result.font_size as f32 * current.text_scale)
             .abs()
@@ -778,6 +850,7 @@ impl App for PopperApp {
             let (light, dark) = theme::themes(&self.public_settings);
             ui.set_themes(light, dark);
         }
+        self.theme = Some(ui.theme());
         let w = ui.window();
         if w == window_toolbar() {
             if ui.take_key(cpui::Key::Escape) {
@@ -787,7 +860,7 @@ impl App for PopperApp {
             if self.toolbar.selection.is_none() {
                 return;
             }
-            platform::configure_floating_window(ui);
+            platform::configure_floating_window(ui, false);
             if let Some((cx, cy)) = self.toolbar.anchor {
                 platform::position_toolbar_at_cursor(ui, cx, cy);
             } else if !self.toolbar.centered_once
@@ -803,14 +876,14 @@ impl App for PopperApp {
             if w == window_settings() {
                 ui::settings::show(ui, self)
             } else if w == window_quick_ask() {
-                platform::configure_floating_window(ui);
+                platform::configure_floating_window(ui, false);
                 ui::quick_ask::show(ui, self);
             } else if let Some(s) = self
                 .result_sessions
                 .iter_mut()
                 .find(|s| window_result(&s.session_id) == w)
             {
-                platform::configure_floating_window(ui);
+                platform::configure_floating_window(ui, true);
                 if let Some(placement) = s.initial_placement.take() {
                     if platform::position_window_at(ui, placement) {
                         s.last_known_size = ui.window_size();
@@ -885,6 +958,13 @@ fn update_result_window(
             }
             ResultDismissMode::Manual => {}
         }
+    }
+    if s.dictionary
+        .as_ref()
+        .is_some_and(|d| d.mode == "dictionary")
+    {
+        s.resize_pending_at = None;
+        return None;
     }
     let size = ui.window_size();
     if size != s.last_known_size {

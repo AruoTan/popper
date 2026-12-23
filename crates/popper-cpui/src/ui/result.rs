@@ -64,6 +64,8 @@ pub struct ResultSessionState {
     pub pointer_seen: bool,
     pub pointer_left_at: Option<Instant>,
     pub initial_placement: Option<platform::WindowPlacement>,
+    pub pending_window_open: bool,
+    pub auto_sized_generation: Option<u64>,
     pub last_known_size: (f32, f32),
     pub resize_pending_at: Option<Instant>,
     pub snapshot: Option<ActionSnapshot>,
@@ -95,6 +97,9 @@ pub struct ResultSessionState {
     pub editing_reply: Option<usize>,
     pub editing_draft: String,
     pub suggesting_query: bool,
+    pub suggestion_pressed: bool,
+    pub eudic_collected_books: Vec<String>,
+    pub adding_book: Option<String>,
     pub adding_generation: Option<u64>,
 }
 pub fn target(text: &str, settings: &PublicSettings) -> Lang {
@@ -123,6 +128,12 @@ pub fn target(text: &str, settings: &PublicSettings) -> Lang {
     }
 }
 impl ResultSessionState {
+    pub(crate) fn dictionary_loading_without_entry(&self) -> bool {
+        self.dictionary
+            .as_ref()
+            .is_some_and(|d| d.mode == "dictionary" && d.status == "loading" && d.entry.is_none())
+    }
+
     fn clear_edit(&mut self) {
         self.editing_reply = None;
         self.editing_draft.clear();
@@ -217,6 +228,8 @@ impl ResultSessionState {
                 self.audio_key.clear();
                 self.audio_status = None;
                 self.eudic_status = None;
+                self.eudic_collected_books.clear();
+                self.adding_book = None;
                 self.invalidate();
                 if d.mode == "dictionary" {
                     self.transcript.clear();
@@ -426,10 +439,11 @@ impl ResultSessionState {
         let session_id = self.session_id.clone();
         let tx = sink.clone();
         let service = a.clone();
-        if self.eudic_loading {
-            ui.spinner();
-        } else if self.eudic_books.is_empty() {
-            if self.eudic_status.is_none() || dictionary_button(ui, Lucide::BookOpen, "我的生词本")
+        if self.eudic_books.is_empty() {
+            if self.eudic_loading {
+                ui.spinner();
+            } else if self.eudic_status.is_none()
+                || dictionary_button(ui, Lucide::BookOpen, "我的生词本")
             {
                 self.eudic_loading = true;
                 sink.spawn(async move {
@@ -446,15 +460,38 @@ impl ResultSessionState {
             let Some(mut category) = self.eudic_selected_book.clone() else {
                 return;
             };
-            let add = dictionary_button(ui, Lucide::Star, "收藏到欧路");
-            ui.row().items_center().gap(3).children(|ui| {
-                ui.lucide(Lucide::BookOpen).size(14);
-                ui.select(&mut category, &options).small().w(106);
+            let p = theme::palette(ui);
+            let mut add = false;
+            ui.row().items_center().gap(4).children(|ui| {
+                eudic_book_select(ui, &self.session_id, &mut category, &options);
+                let slot = ui.row().size(28, 28).center().rounded_md();
+                if self.eudic_loading {
+                    slot.children(|ui| {
+                        ui.spinner();
+                    });
+                    return;
+                }
+                let collected = self.eudic_collected_books.contains(&category);
+                let (_, response) =
+                    slot.hover(|s| s.bg(p.accent_soft))
+                        .children_with_response(|ui| {
+                            if collected {
+                                let star_color = cpui::Color::hex(0xf59e0b);
+                                ui.lucide(Lucide::Star)
+                                    .size(15)
+                                    .color(star_color)
+                                    .fill(star_color);
+                            } else {
+                                ui.lucide(Lucide::Star).size(15);
+                            }
+                        });
+                add = response.clicked() && !collected;
             });
             self.eudic_selected_book = Some(category.clone());
             if add {
                 self.eudic_loading = true;
                 self.adding_generation = Some(generation);
+                self.adding_book = Some(category.clone());
                 self.eudic_status = None;
                 sink.spawn(async move {
                     let result = service.eudic_add(&session_id, generation, &category).await;
@@ -488,7 +525,7 @@ impl ResultSessionState {
         a: &ActionService,
         sink: &CpuiActionSink,
         width: f32,
-    ) -> bool {
+    ) -> Option<cpui::Rect> {
         let before = self.dictionary_query_input.clone();
         let p = theme::palette(ui);
         let t = ui.theme();
@@ -533,18 +570,17 @@ impl ResultSessionState {
         let submit = clicked || input.submitted();
         if submit {
             ui.clear_focus();
-            ui.local_mut(
-                ("dict-suggestion-pressed", &self.session_id),
-                || false,
-                |v| *v = false,
-            );
+            self.suggestion_pressed = false;
             self.lookup(a, sink, &self.dictionary_query_input.clone());
-            return false;
+            return None;
         }
         if before != self.dictionary_query_input {
             self.suggest(a, sink, true);
         }
-        ui.window_focused() && (input.focused() || (!clicked && frame.clicked()))
+        let focused = ui.window_focused() && (input.focused() || (!clicked && frame.clicked()));
+        // Keep the dropdown alive until release when a row takes focus.
+        let visible = focused || self.suggestion_pressed;
+        (visible && frame.rect().w > 0.).then(|| frame.rect())
     }
     fn dictionary_panel(
         &mut self,
@@ -553,30 +589,7 @@ impl ResultSessionState {
         sink: &CpuiActionSink,
         d: &DictionarySnapshot,
         left: Option<f32>,
-        search_focused: bool,
     ) {
-        let items = if self.dictionary_query_input == d.query {
-            &d.suggestions
-        } else if self.suggesting_query {
-            &self.suggestions
-        } else {
-            &d.suggestions
-        };
-        let pressed_key = ("dict-suggestion-pressed", &self.session_id);
-        let suggestion_pressed = ui.local(pressed_key, || false);
-        // Keep the button alive until release after it takes focus on press.
-        if search_focused || suggestion_pressed {
-            let (selected, pressed) = suggestions(ui, items);
-            if let Some(word) = selected {
-                ui.local_mut(pressed_key, || false, |v| *v = false);
-                ui.clear_focus();
-                self.lookup(a, sink, &word);
-                return;
-            }
-            ui.local_mut(pressed_key, || false, |v| *v = pressed);
-        } else {
-            ui.local_mut(pressed_key, || false, |v| *v = false);
-        }
         match d.status.as_str() {
             "loading" => {
                 ui.text("正在查询…").muted();
@@ -618,61 +631,70 @@ impl ResultSessionState {
         entry: &DictionaryEntry,
     ) {
         let p = theme::palette(ui);
-        let accent_color = ui.theme().accent;
-        ui.flow().w_fill().gap(6).children(|ui| {
+        let t = ui.theme().clone();
+        let accent_color = t.accent;
+        ui.row().w_fill().items_center().gap(8).children(|ui| {
             ui.text(&entry.word).text_size(25).font_bold();
-            for (accent, label, phone) in [(1, "英", &entry.uk_phone), (2, "美", &entry.us_phone)]
-            {
-                let Some(phone) = phone
-                    .as_deref()
-                    .map(|p| p.trim().trim_matches('/').trim())
-                    .filter(|p| !p.is_empty())
-                else {
-                    continue;
-                };
-                if ui
-                    .row()
-                    .rounded_full()
-                    .bg(p.accent_soft)
-                    .hover(|s| s.border(1., accent_color))
-                    .children(|ui| {
-                        ui.button(format!("{label} /{phone}/"))
-                            .small()
-                            .ghost()
-                            .icon_end(IconName::Volume)
-                            .clicked()
-                    })
+            ui.spacer();
+            ui.row().items_center().gap(6).children(|ui| {
+                for (accent, label, phone) in
+                    [(1, "英", &entry.uk_phone), (2, "美", &entry.us_phone)]
                 {
-                    let session_id = self.session_id.clone();
-                    let tx = sink.clone();
-                    let service = a.clone();
-                    let url = uuid::Uuid::new_v4().to_string();
-                    self.audio_key = url.clone();
-                    self.audio_status = Some("正在加载发音…".into());
-                    sink.spawn(async move {
-                        let result = service
-                            .dictionary_audio(&session_id, accent)
-                            .await
-                            .and_then(|data| {
-                                let (meta, encoded) = data
-                                    .split_once(',')
-                                    .filter(|(m, _)| m.starts_with("data:audio/"))
-                                    .ok_or("无效的音频数据")?;
-                                if !meta.ends_with(";base64") {
-                                    return Err("无效的音频格式".into());
-                                }
-                                base64::engine::general_purpose::STANDARD
-                                    .decode(encoded)
-                                    .map_err(|e| e.to_string())
+                    let Some(phone) = phone
+                        .as_deref()
+                        .map(|p| p.trim().trim_matches('/').trim())
+                        .filter(|p| !p.is_empty())
+                    else {
+                        continue;
+                    };
+                    if ui
+                        .row()
+                        .h(t.control_height_sm)
+                        .px(10)
+                        .gap(5)
+                        .items_center()
+                        .rounded_full()
+                        .bg_surface()
+                        .border(1., t.border_strong)
+                        .hover(|s| s.bg(p.hover_bg).border(1., accent_color))
+                        .children_with_response(|ui| {
+                            ui.text(format!("{label} /{phone}/")).text_sm();
+                            ui.icon(IconName::Volume).size(t.font_size_sm + 2.0);
+                        })
+                        .1
+                        .clicked()
+                    {
+                        let session_id = self.session_id.clone();
+                        let tx = sink.clone();
+                        let service = a.clone();
+                        let url = uuid::Uuid::new_v4().to_string();
+                        self.audio_key = url.clone();
+                        self.audio_status = None;
+                        sink.spawn(async move {
+                            let result = service
+                                .dictionary_audio(&session_id, accent)
+                                .await
+                                .and_then(|data| {
+                                    let (meta, encoded) = data
+                                        .split_once(',')
+                                        .filter(|(m, _)| m.starts_with("data:audio/"))
+                                        .ok_or("无效的音频数据")?;
+                                    if !meta.ends_with(";base64") {
+                                        return Err("无效的音频格式".into());
+                                    }
+                                    base64::engine::general_purpose::STANDARD
+                                        .decode(encoded)
+                                        .map_err(|e| e.to_string())
+                                });
+                            tx.send(UiEvent::AudioReady {
+                                session_id,
+                                url,
+                                result,
                             });
-                        tx.send(UiEvent::AudioReady {
-                            session_id,
-                            url,
-                            result,
                         });
-                    });
+                    }
                 }
-            }
+            });
         });
         if let Some(msg) = &self.audio_status {
             ui.text(msg).muted().text_sm();
@@ -682,21 +704,37 @@ impl ResultSessionState {
         }
         for def in &entry.definitions {
             let (pos, meaning) = split_definition(def);
-            ui.column().w_fill().gap(3).children(|ui| {
+            let senses = split_senses(meaning);
+            let render_senses = |ui: &mut Ui<'_>| {
+                if senses.len() > 1 {
+                    for (i, sense) in senses.iter().enumerate() {
+                        ui.row().w_fill().items_start().gap(6).children(|ui| {
+                            ui.text(format!("{}.", i + 1)).muted().text_sm();
+                            ui.text(*sense).w_fill().selectable();
+                        });
+                    }
+                } else {
+                    ui.text(senses.first().copied().unwrap_or(meaning))
+                        .w_fill()
+                        .selectable();
+                }
+            };
+            if let Some(pos) = pos {
+                ui.column().w_fill().gap(3).children(|ui| {
+                    ui.row().w_fill().items_start().gap(4).children(|ui| {
+                        ui.text("•").w(14).text_color(accent_color);
+                        ui.text(pos).font_bold().text_color(accent_color);
+                    });
+                    ui.column().w_fill().pl(18).gap(4).children(render_senses);
+                });
+            } else if senses.len() > 1 {
+                ui.column().w_fill().gap(4).children(render_senses);
+            } else {
                 ui.row().w_fill().items_start().gap(4).children(|ui| {
                     ui.text("•").w(14).text_color(accent_color);
-                    if let Some(pos) = pos {
-                        ui.text(pos).font_bold().text_color(accent_color);
-                    } else {
-                        ui.text(meaning).w_fill().selectable();
-                    }
+                    ui.text(meaning).w_fill().selectable();
                 });
-                if pos.is_some() {
-                    ui.column().w_fill().pl(18).children(|ui| {
-                        ui.text(meaning).w_fill().selectable();
-                    });
-                }
-            });
+            }
         }
         if !entry.forms.is_empty() {
             ui.flow().w_fill().gap(6).children(|ui| {
@@ -765,6 +803,23 @@ impl ResultSessionState {
             });
     }
 }
+fn split_senses(meaning: &str) -> Vec<&str> {
+    let mut depth = 0usize;
+    meaning
+        .split(|ch| {
+            match ch {
+                '(' | '（' | '[' | '【' => depth += 1,
+                ')' | '）' | ']' | '】' => depth = depth.saturating_sub(1),
+                '；' | ';' => return depth == 0,
+                _ => {}
+            }
+            false
+        })
+        .map(str::trim)
+        .filter(|sense| !sense.is_empty())
+        .collect()
+}
+
 fn split_definition(def: &str) -> (Option<&str>, &str) {
     let def = def.trim();
     let end = if def.starts_with('【') {
@@ -795,24 +850,6 @@ fn dictionary_button(ui: &mut Ui<'_>, icon: cpui_icon::VectorIcon, label: &str) 
         })
         .1
         .clicked()
-}
-fn suggestions(ui: &mut Ui<'_>, items: &[Suggestion]) -> (Option<String>, bool) {
-    let mut pressed = false;
-    let mut selected = None;
-    if !items.is_empty() {
-        ui.flow().w_fill().gap(3).children(|ui| {
-            for x in items.iter().take(6) {
-                let response = ui.button(&x.word).small().outline().response();
-                if response.pressed() {
-                    pressed = true;
-                }
-                if response.clicked() {
-                    selected = Some(x.word.clone());
-                }
-            }
-        });
-    }
-    (selected, pressed)
 }
 fn icon(ui: &mut Ui<'_>, name: IconName, label: &str) -> bool {
     ui.button("")
@@ -1124,6 +1161,55 @@ fn render_reply(
     });
 }
 
+fn eudic_book_select(
+    ui: &mut Ui<'_>,
+    session_id: &str,
+    selected: &mut String,
+    options: &[(String, &String)],
+) {
+    let t = ui.theme();
+    let current_label = options
+        .iter()
+        .find(|(k, _)| k == selected)
+        .map(|(_, label)| label.as_str())
+        .unwrap_or("选择生词本");
+    let state_key = ("eudic-book-select", session_id);
+    let state = ui.local(state_key, || (false, false));
+    let border_color = match state {
+        (true, _) => t.accent,
+        (false, true) => t.border_strong,
+        _ => t.border,
+    };
+    let (_, trigger) = ui
+        .row()
+        .w(124.0)
+        .h(28)
+        .px(8)
+        .gap(5)
+        .items_center()
+        .bg_surface()
+        .rounded_md()
+        .border(1., border_color)
+        .children_with_response(|ui| {
+            ui.lucide(Lucide::BookOpen).size(14);
+            ui.text(current_label).text_sm().w_fill().truncate();
+            ui.icon(IconName::ChevronDown)
+                .size(13)
+                .text_color(t.muted_foreground);
+        });
+    let is_open = ui
+        .popover(&trigger)
+        .children(|ui| {
+            result_select_list(ui, selected, options, 120.0, f32::INFINITY);
+        })
+        .is_some();
+    let next = (is_open, trigger.hovered());
+    if next != state {
+        ui.local_mut(state_key, || (false, false), |v| *v = next);
+        ui.request_repaint();
+    }
+}
+
 fn result_model_select(
     ui: &mut Ui<'_>,
     session_id: &str,
@@ -1133,7 +1219,6 @@ fn result_model_select(
     window_w: f32,
 ) -> bool {
     let t = ui.theme();
-    let p = theme::palette(ui);
     let current_label = options
         .iter()
         .find(|(k, _)| k == route)
@@ -1166,59 +1251,9 @@ fn result_model_select(
     let is_open = ui
         .popover(&trigger)
         .children(|ui| {
-            let max_text_w = options
-                .iter()
-                .map(|(_, label)| ui.font_system().measure(cpui::Font::ui(t.font_size), label))
-                .fold(0.0, f32::max);
             let min_w = (trigger_w - t.spacing * 4.0 - 2.0).max(120.0);
             let max_w = (window_w - 36.0).max(min_w);
-            // Padding, gap, checkmark and extra space for medium weight.
-            let list_w = (max_text_w + 52.0).clamp(min_w, max_w);
-            let active_bg = if t.is_dark() {
-                cpui::Color::hex(0x4a90ff).alpha(0.22)
-            } else {
-                cpui::Color::hex(0xe3effe)
-            };
-            ui.scroll().w(list_w).max_h(260).children(|ui| {
-                ui.column().w_fill().gap(2).children(|ui| {
-                    for (key, label) in options {
-                        let selected = *route == *key;
-                        let row = ui
-                            .row()
-                            .w_fill()
-                            .px(10)
-                            .py(6)
-                            .gap(12)
-                            .rounded(7)
-                            .items_center();
-                        let row = if selected {
-                            row.bg(active_bg)
-                        } else {
-                            row.hover(|s| s.bg(p.hover_bg))
-                        };
-                        let (_, response) = row.children_with_response(|ui| {
-                            if selected {
-                                ui.text(label)
-                                    .font_medium()
-                                    .text_color(t.accent)
-                                    .w_fill()
-                                    .truncate();
-                                ui.icon(IconName::Check).size(14).text_color(t.accent);
-                            } else {
-                                ui.text(label).w_fill().truncate();
-                                ui.row().w(14).h(14).children(|_| {});
-                            }
-                        });
-                        if response.clicked() {
-                            if !selected {
-                                *route = key.clone();
-                                changed = true;
-                            }
-                            ui.close_popover();
-                        }
-                    }
-                });
-            });
+            changed = result_select_list(ui, route, options, min_w, max_w);
         })
         .is_some();
     let next = (is_open, trigger.hovered());
@@ -1227,6 +1262,133 @@ fn result_model_select(
         ui.request_repaint();
     }
     changed
+}
+
+fn result_select_list<K: Clone + PartialEq, L: AsRef<str>>(
+    ui: &mut Ui<'_>,
+    route: &mut K,
+    options: &[(K, L)],
+    min_w: f32,
+    max_w: f32,
+) -> bool {
+    let t = ui.theme();
+    let p = theme::palette(ui);
+    let mut changed = false;
+    let max_text_w = options
+        .iter()
+        .map(|(_, label)| {
+            ui.font_system()
+                .measure(cpui::Font::ui(t.font_size), label.as_ref())
+        })
+        .fold(0.0, f32::max);
+
+    // Padding, gap, checkmark and extra space for medium weight.
+    let list_w = (max_text_w + 52.0).clamp(min_w, max_w);
+    let active_bg = if t.is_dark() {
+        cpui::Color::hex(0x4a90ff).alpha(0.22)
+    } else {
+        cpui::Color::hex(0xe3effe)
+    };
+    ui.scroll().w(list_w).max_h(260).children(|ui| {
+        ui.column().w_fill().gap(2).children(|ui| {
+            for (key, label) in options {
+                let selected = *route == *key;
+                let row = ui
+                    .row()
+                    .w_fill()
+                    .px(10)
+                    .py(6)
+                    .gap(12)
+                    .rounded(7)
+                    .items_center();
+                let row = if selected {
+                    row.bg(active_bg)
+                } else {
+                    row.hover(|s| s.bg(p.hover_bg))
+                };
+                let (_, response) = row.children_with_response(|ui| {
+                    if selected {
+                        ui.text(label.as_ref())
+                            .font_medium()
+                            .text_color(t.accent)
+                            .w_fill()
+                            .truncate();
+                        ui.icon(IconName::Check).size(14).text_color(t.accent);
+                    } else {
+                        ui.text(label.as_ref()).w_fill().truncate();
+                        ui.row().w(14).h(14).children(|_| {});
+                    }
+                });
+                if response.clicked() {
+                    if !selected {
+                        *route = key.clone();
+                        changed = true;
+                    }
+                    ui.close_popover();
+                }
+            }
+        });
+    });
+    changed
+}
+
+pub const DICT_TWO_COL_MIN_WIDTH: f32 = 700.0;
+pub const DICT_OUTER_CHROME: f32 = 28.0;
+const DICT_LEFT_RATIO: f32 = 0.40;
+const DICT_COL_CHROME: f32 = 48.0;
+
+pub fn dictionary_window_width(
+    fonts: &cpui::FontSystem,
+    theme: &cpui::Theme,
+    entry: Option<&DictionaryEntry>,
+) -> f32 {
+    (dictionary_min_two_col_width(fonts, theme, entry) + DICT_OUTER_CHROME).ceil()
+}
+
+pub fn dictionary_min_two_col_width(
+    fonts: &cpui::FontSystem,
+    theme: &cpui::Theme,
+    entry: Option<&DictionaryEntry>,
+) -> f32 {
+    entry.map_or(DICT_TWO_COL_MIN_WIDTH, |entry| {
+        (dictionary_word_row_min_width(fonts, theme, entry) / DICT_LEFT_RATIO + DICT_COL_CHROME)
+            .max(DICT_TWO_COL_MIN_WIDTH)
+    })
+}
+
+fn dictionary_word_row_min_width(
+    fonts: &cpui::FontSystem,
+    t: &cpui::Theme,
+    entry: &DictionaryEntry,
+) -> f32 {
+    let font_size = t.font_size_sm;
+    let px = 10.0;
+    let icon_gap = 5.0;
+    let icon_size = font_size + 2.0;
+    let word_w = fonts.measure(cpui::Font::ui(25.0).bold(), &entry.word);
+    let mut phonetics_w = 0.0;
+    for (label, phone) in [("英", &entry.uk_phone), ("美", &entry.us_phone)] {
+        let Some(phone) = phone
+            .as_deref()
+            .map(|p| p.trim().trim_matches('/').trim())
+            .filter(|p| !p.is_empty())
+        else {
+            continue;
+        };
+        if phonetics_w > 0.0 {
+            phonetics_w += 6.0;
+        }
+        phonetics_w += fonts.measure(cpui::Font::ui(font_size), &format!("{label} /{phone}/"))
+            + px * 2.0
+            + icon_gap
+            + icon_size
+            + 2.0;
+    }
+    if phonetics_w > 0.0 {
+        // The spacer has an 8 px gap on each side.
+        phonetics_w += 16.0;
+    }
+    (word_w + phonetics_w + 4.0).ceil()
 }
 
 fn result_card(
@@ -1253,7 +1415,7 @@ fn result_card(
     let accent = ui.theme().accent;
     let danger = ui.theme().danger;
     let width = ui.available_width();
-    let mut dictionary_search_focused = false;
+    let mut search_anchor: Option<cpui::Rect> = None;
     let compact_header = width < 550.
         && s.dictionary
             .as_ref()
@@ -1344,7 +1506,7 @@ fn result_card(
             }
             ui.spacer();
             if is_dictionary {
-                dictionary_search_focused = s.dictionary_search(ui, a, sink, search_width);
+                search_anchor = s.dictionary_search(ui, a, sink, search_width);
             }
             if has_original {
                 let muted = ui.theme().muted_foreground;
@@ -1409,7 +1571,25 @@ fn result_card(
         .dictionary
         .as_ref()
         .is_some_and(|d| d.mode == "dictionary");
-    let left = (is_dictionary && width >= 640.).then_some((width - 48.) * 0.55);
+    let entry = s
+        .dictionary
+        .as_ref()
+        .filter(|_| is_dictionary)
+        .and_then(|d| d.entry.as_ref());
+    let min_two_col_width = dictionary_min_two_col_width(ui.font_system(), &ui.theme(), entry);
+    if let Some(d) = s.dictionary.as_ref().filter(|_| entry.is_some()) {
+        if s.auto_sized_generation != Some(d.query_generation) {
+            s.auto_sized_generation = Some(d.query_generation);
+            let (win_w, win_h) = ui.window_size();
+            let target_w = (min_two_col_width + DICT_OUTER_CHROME).ceil();
+            if (win_w - target_w).abs() > 1.0 && win_h > 0.0 {
+                ui.set_window_size(target_w, win_h);
+                s.last_known_size = (target_w, win_h);
+            }
+        }
+    }
+    let left = (is_dictionary && width >= min_two_col_width)
+        .then_some((width - DICT_COL_CHROME) * DICT_LEFT_RATIO);
     let streaming_at_end = running
         && !is_dictionary
         && !s.suppress_auto_scroll
@@ -1428,7 +1608,7 @@ fn result_card(
                     .filter(|d| d.mode == "dictionary")
                     .cloned()
                 {
-                    s.dictionary_panel(ui, a, sink, &d, left, dictionary_search_focused);
+                    s.dictionary_panel(ui, a, sink, &d, left);
                 } else {
                     if s.show_original && !s.source_text.trim().is_empty() {
                         ui.scroll()
@@ -1578,6 +1758,66 @@ fn result_card(
                 composer(ui, s, a, sink, running);
             }
         });
+    let mut any_pressed = false;
+    let mut selected = None;
+    if let (Some(anchor), Some(d)) = (
+        search_anchor,
+        s.dictionary.as_ref().filter(|d| d.mode == "dictionary"),
+    ) {
+        let items = if s.dictionary_query_input == d.query {
+            &d.suggestions
+        } else if s.suggesting_query {
+            &s.suggestions
+        } else {
+            &d.suggestions
+        };
+        if !items.is_empty() {
+            let t = ui.theme();
+            ui.overlay(cpui::Place::Below(anchor))
+                .w(anchor.w)
+                .bg_surface()
+                .border(1., t.border)
+                .rounded(10)
+                .shadow_md()
+                .p(4)
+                .gap(2)
+                .children(|ui| {
+                    for x in items.iter().take(6) {
+                        let (_, response) = ui
+                            .row()
+                            .w_fill()
+                            .px(8)
+                            .py(6)
+                            .gap(8)
+                            .items_center()
+                            .rounded(6)
+                            .hover(|st| st.bg(p.hover_bg))
+                            .children_with_response(|ui| {
+                                ui.icon(IconName::Search)
+                                    .size(13)
+                                    .text_color(t.muted_foreground);
+                                ui.text(&x.word).text_sm().font_medium();
+                                if !x.explanation.trim().is_empty() {
+                                    ui.text(&x.explanation)
+                                        .text_sm()
+                                        .muted()
+                                        .w_fill()
+                                        .truncate();
+                                }
+                            });
+                        any_pressed |= response.pressed();
+                        if response.clicked() {
+                            selected = Some(x.word.clone());
+                        }
+                    }
+                });
+        }
+    }
+    s.suggestion_pressed = selected.is_none() && any_pressed;
+    if let Some(word) = selected {
+        ui.clear_focus();
+        s.lookup(a, sink, &word);
+    }
     open
 }
 fn composer(
@@ -1615,11 +1855,15 @@ fn composer(
     }
     let mut send = false;
     let mut stop = false;
-    if !s.suggesting_query
-        && let (Some(word), _) = suggestions(ui, &s.suggestions)
-    {
-        s.follow_up = word;
-        send = true;
+    if !s.suggesting_query && !s.suggestions.is_empty() {
+        ui.flow().w_fill().gap(3).children(|ui| {
+            for x in s.suggestions.iter().take(6) {
+                if ui.button(&x.word).small().outline().clicked() {
+                    s.follow_up = x.word.clone();
+                    send = true;
+                }
+            }
+        });
     }
     if !s.follow_up_attachments.is_empty() {
         let mut remove = None;

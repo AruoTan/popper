@@ -131,6 +131,15 @@ fn play_audio(data: Vec<u8>) {
     if written.is_err()
         || !players.iter().any(|(program, args)| {
             let mut cmd = Command::new(program);
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                cmd.creation_flags(CREATE_NO_WINDOW);
+            }
+            cmd.stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
             cmd.args(*args);
             if cfg!(windows) {
                 cmd.env("POPPER_AUDIO", &path);
@@ -262,7 +271,7 @@ pub use native::{
 #[cfg(not(windows))]
 mod native {
     use super::*;
-    pub fn configure_floating_window(_ui: &mut cpui::Ui<'_>) {}
+    pub fn configure_floating_window(_ui: &mut cpui::Ui<'_>, _resizable: bool) {}
 
     static TOOLBAR_LOGICAL_RECT: Mutex<Option<(f32, f32, f32, f32)>> = Mutex::new(None);
     pub fn clear() {
@@ -354,10 +363,48 @@ mod native {
         wparam: WPARAM,
         lparam: LPARAM,
         uid: usize,
-        _: usize,
+        dwrefdata: usize,
     ) -> LRESULT {
         unsafe {
             match msg {
+                WM_NCHITTEST if dwrefdata != 0 => {
+                    let hit = DefSubclassProc(hwnd, msg, wparam, lparam);
+                    let mut rect = RECT::default();
+                    if hit != LRESULT(HTCLIENT as isize) || GetWindowRect(hwnd, &mut rect).is_err()
+                    {
+                        return hit;
+                    }
+                    let x = (lparam.0 & 0xffff) as i16 as i32;
+                    let y = ((lparam.0 >> 16) & 0xffff) as i16 as i32;
+                    let scale =
+                        windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd).max(96) as f32 / 96.0;
+                    // Include the 10px shadow and 4px inside the card.
+                    let edge = (14.0 * scale).round() as i32;
+                    let corner = (24.0 * scale).round() as i32;
+                    let rel_x = x - rect.left;
+                    let rel_y = y - rect.top;
+                    let w = rect.right - rect.left;
+                    let h = rect.bottom - rect.top;
+                    if rel_x < edge || rel_x >= w - edge || rel_y < edge || rel_y >= h - edge {
+                        let code = match (
+                            rel_x < corner,
+                            rel_x >= w - corner,
+                            rel_y < corner,
+                            rel_y >= h - corner,
+                        ) {
+                            (true, _, true, _) => HTTOPLEFT,
+                            (_, true, true, _) => HTTOPRIGHT,
+                            (true, _, _, true) => HTBOTTOMLEFT,
+                            (_, true, _, true) => HTBOTTOMRIGHT,
+                            (true, _, _, _) => HTLEFT,
+                            (_, true, _, _) => HTRIGHT,
+                            (_, _, true, _) => HTTOP,
+                            _ => HTBOTTOM,
+                        };
+                        return LRESULT(code as isize);
+                    }
+                    return hit;
+                }
                 WM_STYLECHANGING if wparam.0 as i32 == GWL_EXSTYLE.0 => {
                     // Keep CPUI's layered surface when winit rewrites the extended style.
                     if let Some(style) = (lparam.0 as *mut STYLESTRUCT).as_mut() {
@@ -374,7 +421,7 @@ mod native {
         }
     }
 
-    pub fn configure_floating_window(ui: &mut cpui::Ui<'_>) {
+    pub fn configure_floating_window(ui: &mut cpui::Ui<'_>, resizable: bool) {
         use windows::Win32::Graphics::Dwm::*;
 
         let Some(id) = handle(ui) else { return };
@@ -406,7 +453,12 @@ mod native {
                 (&raw const disable_transitions).cast(),
                 size_of::<windows::core::BOOL>() as u32,
             );
-            let _ = SetWindowSubclass(hwnd, Some(floating_window_subclass), FLOATING_SUBCLASS, 0);
+            let _ = SetWindowSubclass(
+                hwnd,
+                Some(floating_window_subclass),
+                FLOATING_SUBCLASS,
+                resizable as usize,
+            );
         }
         ui.local_mut("floating-window-dwm", || 0isize, |v| *v = id);
     }
