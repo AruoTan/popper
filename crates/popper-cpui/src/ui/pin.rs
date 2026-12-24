@@ -4,7 +4,7 @@ use crate::capture::{
     session::PinWindowState as Pin,
     surface,
 };
-use cpui::{Color, FileDialog, FileDialogOutcome, Key, Rect, Shortcut, Ui};
+use cpui::{Color, CursorIcon, FileDialog, FileDialogOutcome, IconName, Key, Rect, Shortcut, Ui};
 use popper_core::capture::{AnnotationPoint, AnnotationTool, CaptureAnnotation, CaptureTool};
 use std::time::{Duration, Instant};
 
@@ -80,7 +80,7 @@ pub(super) fn commands(ui: &mut Ui, pin: &mut Pin, toolbar: bool) {
     } else if can_export && ui.shortcut_pressed(Shortcut::command('s')) {
         save(ui);
     } else if ui.take_key(Key::Escape) {
-        if pin.interaction.text.take().is_none() {
+        if pin.interaction.menu.take().is_none() && pin.interaction.text.take().is_none() {
             if toolbar {
                 pin.hide_toolbar();
             } else {
@@ -153,60 +153,211 @@ fn editor(ui: &mut Ui, pin: &mut Pin, img_w: f32, img_h: f32, scale: f32, alread
         ui.request_repaint();
     }
 }
+fn menu_divider(ui: &mut Ui) {
+    ui.row()
+        .w_fill()
+        .h(1)
+        .my(4)
+        .mx(6)
+        .bg(Color::hex(0x111827).alpha(0.08))
+        .children(|_| {});
+}
+
+fn menu_item(
+    ui: &mut Ui,
+    icon: IconName,
+    label: &str,
+    shortcut: Option<&str>,
+    checked: Option<bool>,
+    danger: bool,
+    show_shortcut: bool,
+) -> bool {
+    let active = checked == Some(true);
+    let accent = Color::hex(0x2563eb);
+    let danger_color = Color::hex(0xdc2626);
+    let icon_color = if danger {
+        danger_color
+    } else if active {
+        accent
+    } else {
+        Color::hex(0x4b5563)
+    };
+    let text_color = if danger {
+        danger_color
+    } else {
+        Color::hex(0x17191d)
+    };
+    let hover_bg = if danger {
+        danger_color.alpha(0.10)
+    } else {
+        accent.alpha(0.09)
+    };
+    let (_, response) = ui
+        .row()
+        .w_fill()
+        .h(28)
+        .px(8)
+        .rounded(6)
+        .items_center()
+        .justify_between()
+        .gap(8)
+        .hover(|s| s.bg(hover_bg))
+        .children_with_response(|ui| {
+            ui.row().items_center().gap(8).children(|ui| {
+                ui.icon(icon).size(14).text_color(icon_color);
+                ui.text(label)
+                    .text_size(12.5)
+                    .font_medium()
+                    .text_color(text_color);
+            });
+            if active {
+                ui.icon(IconName::Check).size(13).text_color(accent);
+            } else if show_shortcut && let Some(keys) = shortcut {
+                ui.text(keys)
+                    .text_size(10.5)
+                    .text_color(Color::hex(0x8b93a1));
+            }
+        });
+    if response.hovered() {
+        ui.set_cursor(CursorIcon::Pointer);
+    }
+    response.clicked()
+}
+
 fn menu(ui: &mut Ui, pin: &mut Pin, (x, y): (f32, f32), w: f32, h: f32) {
-    let (mw, mh) = (w.min(166.), h.min(238.));
-    let r = Rect::new(x.min(w - mw).max(0.), y.min(h - mh).max(0.), mw, mh);
-    if ui.input().pressed && ui.input().pointer.is_some_and(|(x, y)| !r.contains(x, y)) {
+    let margin = 4.;
+    let max_w = (w - 2. * margin).max(1.);
+    let max_h = (h - 2. * margin).max(1.);
+    let mw = 204_f32.min(max_w);
+    let mh = 236_f32.min(max_h);
+    let r = Rect::new(
+        x.clamp(margin, (w - mw - margin).max(margin)),
+        y.clamp(margin, (h - mh - margin).max(margin)),
+        mw,
+        mh,
+    );
+    if ui.input().pressed
+        && ui
+            .input()
+            .pointer
+            .is_some_and(|(px, py)| !r.contains(px, py))
+    {
         pin.interaction.menu = None;
         return;
     }
+    let show_shortcut = mw >= 176.;
+    let (sc_copy, sc_save, sc_close, sc_destroy) = if cfg!(target_os = "macos") {
+        ("⌘C", "⌘S", "⌘W", "⇧Esc")
+    } else {
+        ("Ctrl+C", "Ctrl+S", "Ctrl+W", "Shift+Esc")
+    };
     let mut done = true;
-    ui.column()
-        .offset(r.x, r.y)
-        .size(mw, mh)
-        .bg_surface()
-        .rounded(8)
-        .p(4)
-        .children(|ui| {
-            ui.scroll().w_fill().h_fill().children(|ui| {
-                ui.column().gap(2).w_fill().children(|ui| {
-                    let action =
-                        |ui: &mut Ui, name: &str| ui.button(name).small().w_fill().clicked();
-                    let checked =
-                        |on: bool, label: &str| format!("{} {label}", if on { "✓" } else { " " });
-                    let copy_image = action(ui, "复制图像");
-                    let save_image = action(ui, "另存图像…");
-                    ui.separator();
-                    let toolbar = action(ui, &checked(pin.toolbar_visible, "显示工具条"));
-                    let annotations = action(ui, &checked(pin.annotations_visible, "显示标注"));
-                    let top = action(ui, &checked(pin.always_on_top, "保持置顶"));
-                    ui.separator();
-                    let close = action(ui, "关闭贴图");
-                    let destroy = action(ui, "彻底销毁");
-                    if copy_image {
-                        copy(ui, pin)
-                    } else if save_image {
-                        save(ui)
-                    } else if toolbar {
-                        if pin.toolbar_visible {
-                            pin.hide_toolbar()
+    ui.with_theme(cpui::Theme::light(), |ui| {
+        ui.column()
+            .offset(r.x, r.y)
+            .size(mw, mh)
+            .bg(Color::hex(0xffffff).alpha(0.97))
+            .border(1, Color::hex(0x111827).alpha(0.11))
+            .rounded(10)
+            .shadow_lg()
+            .p(5)
+            .children(|ui| {
+                ui.scroll().w_fill().h_fill().children(|ui| {
+                    ui.column().gap(1).w_fill().children(|ui| {
+                        let copy_image = menu_item(
+                            ui,
+                            IconName::Copy,
+                            "复制图像",
+                            Some(sc_copy),
+                            None,
+                            false,
+                            show_shortcut,
+                        );
+                        let save_image = menu_item(
+                            ui,
+                            IconName::Download,
+                            "另存图像…",
+                            Some(sc_save),
+                            None,
+                            false,
+                            show_shortcut,
+                        );
+                        menu_divider(ui);
+                        let toolbar = menu_item(
+                            ui,
+                            IconName::Edit,
+                            "编辑工具条",
+                            None,
+                            Some(pin.toolbar_visible),
+                            false,
+                            show_shortcut,
+                        );
+                        let annotations = menu_item(
+                            ui,
+                            if pin.annotations_visible {
+                                IconName::Eye
+                            } else {
+                                IconName::EyeOff
+                            },
+                            "显示标注",
+                            None,
+                            Some(pin.annotations_visible),
+                            false,
+                            show_shortcut,
+                        );
+                        let top = menu_item(
+                            ui,
+                            IconName::Pin,
+                            "保持置顶",
+                            None,
+                            Some(pin.always_on_top),
+                            false,
+                            show_shortcut,
+                        );
+                        menu_divider(ui);
+                        let close = menu_item(
+                            ui,
+                            IconName::Close,
+                            "关闭贴图",
+                            Some(sc_close),
+                            None,
+                            false,
+                            show_shortcut,
+                        );
+                        let destroy = menu_item(
+                            ui,
+                            IconName::Trash,
+                            "彻底销毁",
+                            Some(sc_destroy),
+                            None,
+                            true,
+                            show_shortcut,
+                        );
+                        if copy_image {
+                            copy(ui, pin)
+                        } else if save_image {
+                            save(ui)
+                        } else if toolbar {
+                            if pin.toolbar_visible {
+                                pin.hide_toolbar()
+                            } else {
+                                pin.toolbar_visible = true
+                            }
+                        } else if annotations {
+                            pin.toggle_annotations_visible()
+                        } else if top {
+                            pin.always_on_top = !pin.always_on_top;
+                            ui.set_always_on_top(pin.always_on_top)
+                        } else if close || destroy {
+                            pin.interaction.destroy = destroy;
+                            pin.interaction.closing = true;
                         } else {
-                            pin.toolbar_visible = true
+                            done = false;
                         }
-                    } else if annotations {
-                        pin.toggle_annotations_visible()
-                    } else if top {
-                        pin.always_on_top = !pin.always_on_top;
-                        ui.set_always_on_top(pin.always_on_top)
-                    } else if close || destroy {
-                        pin.interaction.destroy = destroy;
-                        pin.interaction.closing = true;
-                    } else {
-                        done = false;
-                    }
+                    });
                 });
             });
-        });
+    });
     if done {
         pin.interaction.menu = None;
         ui.request_repaint()

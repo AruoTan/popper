@@ -2,7 +2,7 @@ use crate::capture::{
     session::{ActiveCapture, CaptureMode},
     surface,
 };
-use cpui::{Color, FileDialog, FileDialogOutcome, Key, Rect, Ui};
+use cpui::{Color, CursorIcon, FileDialog, FileDialogOutcome, IconName, Key, Rect, Ui};
 use popper_core::capture::{CaptureRect, RecordingPhase as Phase, recording::timeline::Timeline};
 #[cfg(windows)]
 use popper_core::capture::{RecordingOptions, platform, recording::Recording};
@@ -32,13 +32,13 @@ pub struct RecordingSessionState {
 fn toolbar(screen: CaptureRect, r: CaptureRect, scale: f64) -> CaptureRect {
     let px = |n: f64| (n * scale).round() as u32;
     let margin = px(12.);
-    let width = px(480.).min(screen.width.saturating_sub(2 * margin).max(1));
-    let height = px(48.).min(screen.height.saturating_sub(2 * margin).max(1));
+    let width = px(432.).min(screen.width.saturating_sub(2 * margin).max(1));
+    let height = px(44.).min(screen.height.saturating_sub(2 * margin).max(1));
     let clamp = |pos: i32, available: u32| {
         let inset = margin.min(available / 2);
         pos.clamp(inset as i32, (available - inset) as i32)
     };
-    let gap = px(8.) as i32;
+    let gap = px(10.) as i32;
     let bottom = r.y + r.height as i32;
     let below = bottom + gap;
     let y = if below <= screen.height.saturating_sub(height + margin) as i32 {
@@ -279,6 +279,126 @@ enum Action {
     Cancel,
 }
 
+fn hud_divider(ui: &mut Ui) {
+    ui.row()
+        .size(1, 18)
+        .mx(2)
+        .bg(Color::hex(0xffffff).alpha(0.12))
+        .children(|_| {});
+}
+
+fn hud_icon_button(
+    ui: &mut Ui,
+    icon: IconName,
+    active: bool,
+    danger_hover: bool,
+    disabled: bool,
+) -> bool {
+    let accent = Color::hex(0x3b82f6);
+    let danger = Color::hex(0xef4444);
+    let bg = if active {
+        accent.alpha(0.22)
+    } else {
+        Color::hex(0xffffff).alpha(0.)
+    };
+    let border = if active {
+        Color::hex(0x60a5fa).alpha(0.45)
+    } else {
+        Color::hex(0xffffff).alpha(0.)
+    };
+    let icon_color = if active {
+        Color::hex(0x93c5fd)
+    } else {
+        Color::hex(0xb4bcc8)
+    };
+    let hover_bg = if danger_hover {
+        danger.alpha(0.22)
+    } else if active {
+        accent.alpha(0.30)
+    } else {
+        Color::hex(0xffffff).alpha(0.10)
+    };
+    let mut row = ui
+        .row()
+        .size(28, 28)
+        .rounded(7)
+        .items_center()
+        .justify_center()
+        .bg(bg)
+        .border(1, border);
+    if disabled {
+        row = row.opacity(0.35);
+    } else {
+        row = row.hover(|s| s.bg(hover_bg));
+    }
+    let (_, response) = row.children_with_response(|ui| {
+        ui.icon(icon).size(14).text_color(icon_color);
+    });
+    if response.hovered() && !disabled {
+        ui.set_cursor(CursorIcon::Pointer);
+    }
+    !disabled && response.clicked()
+}
+
+#[derive(Clone, Copy)]
+enum HudPillTone {
+    Crimson,
+    Blue,
+    Subtle,
+}
+
+fn hud_pill_button(
+    ui: &mut Ui,
+    icon: IconName,
+    label: &str,
+    tone: HudPillTone,
+    disabled: bool,
+) -> bool {
+    let (bg, hover_bg, border, fg) = match tone {
+        HudPillTone::Crimson => (
+            Color::hex(0xef4444),
+            Color::hex(0xdc2626),
+            Color::hex(0xf87171).alpha(0.35),
+            Color::hex(0xffffff),
+        ),
+        HudPillTone::Blue => (
+            Color::hex(0x2563eb),
+            Color::hex(0x1d4ed8),
+            Color::hex(0x60a5fa).alpha(0.35),
+            Color::hex(0xffffff),
+        ),
+        HudPillTone::Subtle => (
+            Color::hex(0xffffff).alpha(0.10),
+            Color::hex(0xffffff).alpha(0.17),
+            Color::hex(0xffffff).alpha(0.12),
+            Color::hex(0xf3f4f6),
+        ),
+    };
+    let mut row = ui
+        .row()
+        .h(28)
+        .px(10)
+        .gap(5)
+        .rounded(7)
+        .items_center()
+        .justify_center()
+        .bg(bg)
+        .border(1, border);
+    if disabled {
+        row = row.opacity(0.40);
+    } else {
+        row = row.hover(|s| s.bg(hover_bg));
+    }
+    let (_, response) = row.children_with_response(|ui| {
+        ui.icon(icon).size(13).text_color(fg);
+        ui.text(label).text_size(12).font_semibold().text_color(fg);
+    });
+    if response.hovered() && !disabled {
+        ui.set_cursor(CursorIcon::Pointer);
+    }
+    !disabled && response.clicked()
+}
+
 fn controls(ui: &mut Ui, active: &ActiveCapture, s: &RecordingSessionState) -> Option<Action> {
     let (w, h) = ui.window_size();
     let scale = (w / active.screen.width as f32).min(h / active.screen.height as f32);
@@ -291,26 +411,52 @@ fn controls(ui: &mut Ui, active: &ActiveCapture, s: &RecordingSessionState) -> O
         )
     };
     let bar = rect(s.toolbar);
-    use super::capture_bar;
-    use cpui::IconName as I;
-    let (color, dot) = match s.phase {
-        Phase::Paused => (0xe0a53b, 0xc38a20),
-        _ => (0xef5350, 0xdf3535),
+    let (border_hex, dot_hex, badge_bg, badge_fg, badge_text) = match s.phase {
+        Phase::Ready => (
+            0xef4444,
+            0xef4444,
+            Color::hex(0xffffff).alpha(0.08),
+            Color::hex(0xd1d5db),
+            "准备",
+        ),
+        Phase::Recording => (
+            0xef4444,
+            0xef4444,
+            Color::hex(0xef4444).alpha(0.18),
+            Color::hex(0xfca5a5),
+            "录制中",
+        ),
+        Phase::Paused => (
+            0xf59e0b,
+            0xf59e0b,
+            Color::hex(0xf59e0b).alpha(0.18),
+            Color::hex(0xfcd34d),
+            "已暂停",
+        ),
+        Phase::Stopped => (
+            0x22c55e,
+            0x22c55e,
+            Color::hex(0x22c55e).alpha(0.18),
+            Color::hex(0x86efac),
+            "已停止",
+        ),
+        Phase::Failed => (
+            0xef4444,
+            0xf87171,
+            Color::hex(0xef4444).alpha(0.20),
+            Color::hex(0xfca5a5),
+            "已中断",
+        ),
     };
-    let (status, primary) = match s.phase {
-        Phase::Ready => ("准备就绪", Some((I::Play, "开始", "开始录制"))),
-        Phase::Recording => ("录制中", Some((I::Pause, "暂停", "暂停录制"))),
-        Phase::Paused => ("已暂停", Some((I::Play, "继续", "继续录制"))),
-        Phase::Stopped | Phase::Failed => ("已停止，可保存", None),
-    };
-    let status = if s.saving { "正在保存…" } else { status };
+    let badge_text = if s.saving { "保存中" } else { badge_text };
     let ready = s.phase == Phase::Ready;
-    let hint = if ready {
-        "点击开始录制 · Esc 退出"
-    } else {
-        "Esc 停止并保留录制"
-    };
     let seconds = s.elapsed_ms / 1000;
+    let pulse = if s.phase == Phase::Recording {
+        let phase = (s.elapsed_ms % 1200) as f32 / 1200. * std::f32::consts::TAU;
+        0.18 + 0.22 * (0.5 + 0.5 * phase.sin())
+    } else {
+        0.22
+    };
     let mut action = None;
     ui.stack().size(w, h).children(|ui| {
         if active.demo {
@@ -322,99 +468,149 @@ fn controls(ui: &mut Ui, active: &ActiveCapture, s: &RecordingSessionState) -> O
         ui.canvas(w, h).paint(|p| {
             if s.selection.width > 0 && s.selection.height > 0 {
                 for edge in edges(s.selection, active.scale) {
-                    p.rect(rect(edge), Color::hex(color));
+                    p.rect(rect(edge), Color::hex(border_hex));
                 }
             }
         });
-        let mut theme = capture_bar::theme();
-        theme.font_size = 12.;
-        ui.with_theme(theme, |ui| {
-            capture_bar::surface(ui, bar, |ui| {
-                ui.row().w_fill().items_center().gap(8).children(|ui| {
-                    ui.row()
-                        .size(7, 7)
-                        .rounded(4)
-                        .bg(Color::hex(dot))
-                        .children(|_| {});
-                    ui.text(format!("{:02}:{:02}", seconds / 60, seconds % 60));
-                    ui.text(s.error.as_deref().unwrap_or(status))
-                        .w_fill()
-                        .truncate()
-                        .text_color(Color::hex(if s.error.is_some() {
-                            0xb42318
+        ui.with_theme(cpui::Theme::dark(), |ui| {
+            ui.row()
+                .offset(bar.x, bar.y)
+                .size(bar.w, bar.h)
+                .px(10)
+                .gap(8)
+                .items_center()
+                .bg(Color::hex(0x16181f).alpha(0.95))
+                .border(1, Color::hex(0xffffff).alpha(0.13))
+                .rounded(12)
+                .children_with_response(|ui| {
+                    // Left: live status dot + tabular timer + compact status pill or error
+                    ui.row().w_fill().items_center().gap(7).children(|ui| {
+                        ui.row()
+                            .size(12, 12)
+                            .rounded_full()
+                            .items_center()
+                            .justify_center()
+                            .bg(Color::hex(dot_hex).alpha(pulse))
+                            .children(|ui| {
+                                ui.row()
+                                    .size(6, 6)
+                                    .rounded_full()
+                                    .bg(Color::hex(dot_hex))
+                                    .children(|_| {});
+                            });
+                        ui.text(format!("{:02}:{:02}", seconds / 60, seconds % 60))
+                            .text_size(13.5)
+                            .font_semibold()
+                            .tabular_nums(true)
+                            .text_color(Color::hex(0xf8fafc));
+                        if let Some(err) = s.error.as_deref() {
+                            ui.text(err)
+                                .w_fill()
+                                .truncate()
+                                .text_size(11.5)
+                                .text_color(Color::hex(0xfca5a5));
                         } else {
-                            0x171717
-                        }))
-                        .tooltip(s.error.as_deref().unwrap_or(hint));
-                    if capture_bar::tool_button(
-                        ui,
-                        Some(if s.audio { I::Mic } else { I::MicOff }),
-                        if s.audio {
-                            "录音已开启：系统声音和麦克风 · 开始前设置"
-                        } else {
-                            "录音已关闭 · 开始前设置"
-                        },
-                        s.audio,
-                        !ready || s.saving,
-                        None,
-                        None,
-                    ) {
-                        action = Some(Action::Audio);
-                    }
-                    if capture_bar::tool_button(
-                        ui,
-                        Some(I::Navigation),
-                        if s.cursor {
-                            "录制鼠标已开启 · 开始前设置"
-                        } else {
-                            "录制鼠标已关闭 · 开始前设置"
-                        },
-                        s.cursor,
-                        !ready || s.saving,
-                        None,
-                        None,
-                    ) {
-                        action = Some(Action::Cursor);
-                    }
-                    if let Some((icon, label, tip)) = primary {
-                        if capture_bar::labeled_tool_button(ui, icon, label, tip, false, s.saving) {
-                            action = Some(Action::Primary);
+                            ui.row().px(6).py(2).rounded(5).bg(badge_bg).children(|ui| {
+                                ui.text(badge_text)
+                                    .text_size(11)
+                                    .font_medium()
+                                    .text_color(badge_fg);
+                            });
                         }
-                    }
-                    let (icon, label, tip) = if ready {
-                        (I::Stop, "完成", "开始录制后可完成并保存")
-                    } else if s.running() {
-                        (I::Stop, "完成", "停止并保存 · Esc 仅停止")
-                    } else {
-                        (I::Download, "保存", "保存 MP4")
-                    };
-                    if capture_bar::labeled_tool_button(
-                        ui,
-                        icon,
-                        label,
-                        tip,
-                        false,
-                        s.saving || !s.can_save(),
-                    ) {
-                        action = Some(Action::Save);
-                    }
-                    if capture_bar::tool_button(
-                        ui,
-                        Some(I::Close),
-                        if ready {
-                            "退出录屏准备"
-                        } else {
-                            "丢弃本次录制"
-                        },
-                        false,
-                        s.saving,
-                        None,
-                        None,
-                    ) {
-                        action = Some(Action::Cancel);
-                    }
+                    });
+                    hud_divider(ui);
+                    // Middle: pre-recording audio & cursor toggles
+                    ui.row().items_center().gap(4).children(|ui| {
+                        if hud_icon_button(
+                            ui,
+                            if s.audio {
+                                IconName::Mic
+                            } else {
+                                IconName::MicOff
+                            },
+                            s.audio,
+                            false,
+                            !ready || s.saving,
+                        ) {
+                            action = Some(Action::Audio);
+                        }
+                        if hud_icon_button(ui, IconName::Mouse, s.cursor, false, !ready || s.saving)
+                        {
+                            action = Some(Action::Cursor);
+                        }
+                    });
+                    hud_divider(ui);
+                    // Right: phase-specific primary/finish/discard controls
+                    ui.row().items_center().gap(6).children(|ui| {
+                        match s.phase {
+                            Phase::Ready => {
+                                if hud_pill_button(
+                                    ui,
+                                    IconName::Play,
+                                    "开始",
+                                    HudPillTone::Crimson,
+                                    s.saving,
+                                ) {
+                                    action = Some(Action::Primary);
+                                }
+                            }
+                            Phase::Recording => {
+                                if hud_pill_button(
+                                    ui,
+                                    IconName::Pause,
+                                    "暂停",
+                                    HudPillTone::Subtle,
+                                    s.saving,
+                                ) {
+                                    action = Some(Action::Primary);
+                                }
+                                if hud_pill_button(
+                                    ui,
+                                    IconName::Stop,
+                                    "完成",
+                                    HudPillTone::Crimson,
+                                    s.saving || !s.can_save(),
+                                ) {
+                                    action = Some(Action::Save);
+                                }
+                            }
+                            Phase::Paused => {
+                                if hud_pill_button(
+                                    ui,
+                                    IconName::Play,
+                                    "继续",
+                                    HudPillTone::Subtle,
+                                    s.saving,
+                                ) {
+                                    action = Some(Action::Primary);
+                                }
+                                if hud_pill_button(
+                                    ui,
+                                    IconName::Stop,
+                                    "完成",
+                                    HudPillTone::Crimson,
+                                    s.saving || !s.can_save(),
+                                ) {
+                                    action = Some(Action::Save);
+                                }
+                            }
+                            Phase::Stopped | Phase::Failed => {
+                                if hud_pill_button(
+                                    ui,
+                                    IconName::Download,
+                                    "保存",
+                                    HudPillTone::Blue,
+                                    s.saving || !s.can_save(),
+                                ) {
+                                    action = Some(Action::Save);
+                                }
+                            }
+                        }
+                        if hud_icon_button(ui, IconName::Close, false, !ready, s.saving) {
+                            action = Some(Action::Cancel);
+                        }
+                    });
                 });
-            });
         });
     });
     action
