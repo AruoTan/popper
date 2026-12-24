@@ -5,14 +5,13 @@ mod presentation;
 use super::{CaptureCandidate, CapturePoint, CaptureRect};
 use serde::{Deserialize, Serialize};
 use windows::{
-    core::{BOOL, PCWSTR},
     Win32::{
         Foundation::{HWND, LPARAM, POINT, RECT},
         Graphics::Dwm::{
-            DwmFlush, DwmGetWindowAttribute, DwmSetWindowAttribute, DWMSBT_NONE,
-            DWMWA_BORDER_COLOR, DWMWA_CLOAKED, DWMWA_COLOR_NONE, DWMWA_EXTENDED_FRAME_BOUNDS,
-            DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_TRANSITIONS_FORCEDISABLED,
-            DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
+            DWMSBT_NONE, DWMWA_BORDER_COLOR, DWMWA_CLOAKED, DWMWA_COLOR_NONE,
+            DWMWA_EXTENDED_FRAME_BOUNDS, DWMWA_SYSTEMBACKDROP_TYPE,
+            DWMWA_TRANSITIONS_FORCEDISABLED, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
+            DwmFlush, DwmGetWindowAttribute, DwmSetWindowAttribute,
         },
         UI::{
             Controls::Dialogs::{
@@ -20,12 +19,13 @@ use windows::{
                 OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW,
             },
             WindowsAndMessaging::{
-                EnumChildWindows, EnumWindows, GetAncestor, GetForegroundWindow,
-                GetPhysicalCursorPos, GetWindowRect, GetWindowTextW, IsChild, IsIconic, IsWindow,
-                IsWindowVisible, SetForegroundWindow, SetPhysicalCursorPos, GA_ROOT, GA_ROOTOWNER,
+                EnumChildWindows, EnumWindows, GA_ROOT, GA_ROOTOWNER, GetAncestor,
+                GetForegroundWindow, GetPhysicalCursorPos, GetWindowRect, GetWindowTextW, IsChild,
+                IsIconic, IsWindow, IsWindowVisible, SetForegroundWindow, SetPhysicalCursorPos,
             },
         },
     },
+    core::{BOOL, PCWSTR},
 };
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -45,7 +45,7 @@ pub fn pin_toolbar_geometry(
     meta: &super::PinnedImageState,
 ) -> Result<(CaptureRect, CaptureRect, f64), String> {
     use windows::Win32::Graphics::Gdi::{
-        GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
     };
     let mut frame = RECT::default();
     unsafe { GetWindowRect(hwnd, &mut frame) }.map_err(|e| e.to_string())?;
@@ -83,7 +83,7 @@ pub fn pin_toolbar_geometry(
     ))
 }
 pub fn position_pin_toolbar(hwnd: HWND, rect: CaptureRect) -> Result<(), String> {
-    use windows::Win32::UI::WindowsAndMessaging::{SetWindowPos, SWP_NOACTIVATE, SWP_NOZORDER};
+    use windows::Win32::UI::WindowsAndMessaging::{SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos};
     let mut current = RECT::default();
     unsafe { GetWindowRect(hwnd, &mut current) }.map_err(|e| e.to_string())?;
     if current.left == rect.x
@@ -110,7 +110,7 @@ pub fn drag_pin(hwnd: HWND, anchor: Option<CapturePoint>) -> Result<Option<Captu
     use windows::Win32::UI::{
         Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON},
         WindowsAndMessaging::{
-            GetSystemMetrics, SetWindowPos, SM_SWAPBUTTON, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
+            GetSystemMetrics, SM_SWAPBUTTON, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos,
         },
     };
     let primary = if unsafe { GetSystemMetrics(SM_SWAPBUTTON) } == 0 {
@@ -167,7 +167,7 @@ pub fn capture_region(screen: CaptureRect, rect: CaptureRect) -> Result<image::R
         return Err("滚动选区超出屏幕范围".into());
     }
     use windows::Win32::Graphics::Gdi::{
-        GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONULL,
+        GetMonitorInfoW, MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromPoint,
     };
     let point = POINT {
         x: screen.x + (screen.width / 2) as i32,
@@ -237,7 +237,7 @@ pub fn focus(hwnd: HWND) -> Result<(), String> {
 
 /// One UI-thread attempt, after the session has suspended system animations.
 pub fn present_capture(hwnd: HWND, initial: bool) -> Result<bool, String> {
-    use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_SHOW};
+    use windows::Win32::UI::WindowsAndMessaging::{SW_SHOW, ShowWindow};
     if initial {
         configure_capture_surface(hwnd);
         frame::install(hwnd)?;
@@ -317,7 +317,16 @@ pub fn configure_capture_surface(hwnd: HWND) {
 }
 pub fn screen() -> Result<(xcap::Monitor, CaptureRect, f64), String> {
     let (x, y) = cursor()?;
+    screen_at(x, y)
+}
+
+pub fn screen_at(x: i32, y: i32) -> Result<(xcap::Monitor, CaptureRect, f64), String> {
     let monitor = xcap::Monitor::from_point(x, y).map_err(|e| e.to_string())?;
+    let (rect, scale) = monitor_geometry(&monitor)?;
+    Ok((monitor, rect, scale))
+}
+
+fn monitor_geometry(monitor: &xcap::Monitor) -> Result<(CaptureRect, f64), String> {
     let rect = CaptureRect {
         x: monitor.x().map_err(|e| e.to_string())?,
         y: monitor.y().map_err(|e| e.to_string())?,
@@ -328,8 +337,25 @@ pub fn screen() -> Result<(xcap::Monitor, CaptureRect, f64), String> {
     if !scale.is_finite() || scale <= 0.0 {
         return Err("显示器缩放比例无效".into());
     }
-    Ok((monitor, rect, scale))
+    Ok((rect, scale))
 }
+
+pub fn fallback_screen() -> Result<(CaptureRect, f64), String> {
+    if let Ok((_, rect, scale)) = screen() {
+        return Ok((rect, scale));
+    }
+    let mut first = None;
+    for monitor in xcap::Monitor::all().map_err(|e| format!("无法枚举显示器：{e}"))? {
+        if let Ok(geometry) = monitor_geometry(&monitor) {
+            if monitor.is_primary().unwrap_or(false) {
+                return Ok(geometry);
+            }
+            first.get_or_insert(geometry);
+        }
+    }
+    first.ok_or_else(|| "暂无可用显示器，视频仍已保留".into())
+}
+
 fn target_window(hwnd: HWND) -> Option<TargetWindow> {
     unsafe {
         if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {

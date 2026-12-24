@@ -5,7 +5,7 @@ use crate::capture::{
 use cpui::{Color, FileDialog, FileDialogOutcome, Key, Rect, Ui};
 use popper_core::capture::{CaptureRect, RecordingPhase as Phase, recording::timeline::Timeline};
 #[cfg(windows)]
-use popper_core::capture::{RecordingOptions, recording::Recording};
+use popper_core::capture::{RecordingOptions, platform, recording::Recording};
 use std::time::{Duration, Instant};
 
 const SAVE: &str = "recording-save-mp4";
@@ -21,6 +21,8 @@ pub struct RecordingSessionState {
     pub surface_applied: bool,
     saving: bool,
     #[cfg(windows)]
+    last_screen_check: Instant,
+    #[cfg(windows)]
     recorder: Option<Recording>,
     #[cfg(windows)]
     escape_down: bool,
@@ -29,37 +31,56 @@ pub struct RecordingSessionState {
 
 fn toolbar(screen: CaptureRect, r: CaptureRect, scale: f64) -> CaptureRect {
     let px = |n: f64| (n * scale).round() as u32;
-    let width = px(520.).min(screen.width);
-    let height = px(68.).min(screen.height);
+    let margin = px(12.);
+    let width = px(480.).min(screen.width.saturating_sub(2 * margin).max(1));
+    let height = px(48.).min(screen.height.saturating_sub(2 * margin).max(1));
+    let clamp = |pos: i32, available: u32| {
+        let inset = margin.min(available / 2);
+        pos.clamp(inset as i32, (available - inset) as i32)
+    };
     let gap = px(8.) as i32;
-    let below = r.y + r.height as i32 + gap;
-    let max_y = (screen.height - height) as i32;
-    let above = r.y - gap - height as i32;
-    let y = if below <= max_y || (above < 0 && below - max_y <= -above) {
+    let bottom = r.y + r.height as i32;
+    let below = bottom + gap;
+    let y = if below <= screen.height.saturating_sub(height + margin) as i32 {
         below
     } else {
-        above
+        bottom - height as i32 - gap
     };
     CaptureRect {
-        x: (r.x + (r.width as i32 - width as i32) / 2).clamp(0, (screen.width - width) as i32),
-        y: y.clamp(0, max_y),
+        x: clamp(
+            r.x + r.width as i32 - width as i32,
+            screen.width.saturating_sub(width),
+        ),
+        y: clamp(y, screen.height.saturating_sub(height)),
         width,
         height,
     }
 }
 
-fn edges(r: CaptureRect) -> [CaptureRect; 4] {
-    let top = CaptureRect { height: 3, ..r };
-    let left = CaptureRect { width: 3, ..r };
+#[cfg(windows)]
+fn recovery_toolbar(screen: CaptureRect, scale: f64) -> CaptureRect {
+    let mut bar = toolbar(screen, CaptureRect::default(), scale);
+    bar.x = ((screen.width - bar.width) / 2) as i32;
+    bar.y = ((12.0 * scale).round() as u32).min(screen.height.saturating_sub(bar.height)) as i32;
+    bar
+}
+
+fn edges(r: CaptureRect, scale: f64) -> [CaptureRect; 4] {
+    let border = (2.0 * scale).ceil().max(1.0) as u32;
+    let top = CaptureRect {
+        height: border,
+        ..r
+    };
+    let left = CaptureRect { width: border, ..r };
     [
         top,
         CaptureRect {
-            y: r.y + r.height as i32 - 3,
+            y: r.y + r.height as i32 - border as i32,
             ..top
         },
         left,
         CaptureRect {
-            x: r.x + r.width as i32 - 3,
+            x: r.x + r.width as i32 - border as i32,
             ..left
         },
     ]
@@ -70,11 +91,20 @@ fn enter(ui: &Ui, active: &mut ActiveCapture) -> Result<(), String> {
     if !active.annotations.is_empty() {
         return Err("请先清除标注".into());
     }
-    if selection.width < 32 || selection.height < 32 {
-        return Err("录屏区域至少需要 32 × 32 像素".into());
+    if !selection.valid_within(active.screen.width, active.screen.height)
+        || selection.width < 32
+        || selection.height < 32
+    {
+        return Err("请选择至少 32 × 32 像素的有效录屏区域".into());
     }
-    #[cfg(windows)]
-    drop(active.animation_pause.take());
+    if !active.demo {
+        surface::set_exclude_from_capture(ui, true)?;
+        #[cfg(windows)]
+        {
+            platform::flush();
+            drop(active.animation_pause.take());
+        }
+    }
     let state = RecordingSessionState {
         selection,
         toolbar: toolbar(active.screen, selection, active.scale),
@@ -87,6 +117,8 @@ fn enter(ui: &Ui, active: &mut ActiveCapture) -> Result<(), String> {
         saving: false,
         timeline: None,
         #[cfg(windows)]
+        last_screen_check: Instant::now(),
+        #[cfg(windows)]
         escape_down: false,
         #[cfg(windows)]
         recorder: if active.demo {
@@ -97,17 +129,21 @@ fn enter(ui: &Ui, active: &mut ActiveCapture) -> Result<(), String> {
     };
     let state = active.recording.insert(state);
     if !active.demo {
-        surface::set_exclude_from_capture(ui, true)?;
         #[cfg(windows)]
         {
             active.overlay_hwnd = surface::hwnd_from_ui(ui).ok_or("录屏窗口句柄不可用")?;
         }
-        let [top, bottom, left, right] = edges(selection);
+        let [top, bottom, left, right] = edges(selection, active.scale);
         surface::apply_keep_regions(
             ui,
             active.screen,
             &[top, bottom, left, right, state.toolbar],
         )?;
+        #[cfg(windows)]
+        {
+            platform::restore_foreground(active.foreground_hwnd);
+            platform::flush();
+        }
     }
     state.surface_applied = true;
     Ok(())
@@ -221,6 +257,20 @@ impl RecordingSessionState {
     }
 }
 
+enum EscapeEffect {
+    Exit,
+    Stop,
+    Ignore,
+}
+
+fn handle_escape(phase: Phase) -> EscapeEffect {
+    match phase {
+        Phase::Ready => EscapeEffect::Exit,
+        Phase::Recording | Phase::Paused => EscapeEffect::Stop,
+        Phase::Stopped | Phase::Failed => EscapeEffect::Ignore,
+    }
+}
+
 enum Action {
     Primary,
     Audio,
@@ -241,14 +291,25 @@ fn controls(ui: &mut Ui, active: &ActiveCapture, s: &RecordingSessionState) -> O
         )
     };
     let bar = rect(s.toolbar);
-    let (color, status, primary) = match s.phase {
-        Phase::Ready => (0x308aff, "准备就绪", "开始"),
-        Phase::Recording => (0xff394f, "录制中", "暂停"),
-        Phase::Paused => (0xffac20, "已暂停", "继续"),
-        Phase::Stopped => (0x308aff, "已停止，可保存", "开始"),
-        Phase::Failed => (0xef4444, "录制失败", "开始"),
+    use super::capture_bar;
+    use cpui::IconName as I;
+    let (color, dot) = match s.phase {
+        Phase::Paused => (0xe0a53b, 0xc38a20),
+        _ => (0xef5350, 0xdf3535),
     };
+    let (status, primary) = match s.phase {
+        Phase::Ready => ("准备就绪", Some((I::Play, "开始", "开始录制"))),
+        Phase::Recording => ("录制中", Some((I::Pause, "暂停", "暂停录制"))),
+        Phase::Paused => ("已暂停", Some((I::Play, "继续", "继续录制"))),
+        Phase::Stopped | Phase::Failed => ("已停止，可保存", None),
+    };
+    let status = if s.saving { "正在保存…" } else { status };
     let ready = s.phase == Phase::Ready;
+    let hint = if ready {
+        "点击开始录制 · Esc 退出"
+    } else {
+        "Esc 停止并保留录制"
+    };
     let seconds = s.elapsed_ms / 1000;
     let mut action = None;
     ui.stack().size(w, h).children(|ui| {
@@ -259,65 +320,102 @@ fn controls(ui: &mut Ui, active: &ActiveCapture, s: &RecordingSessionState) -> O
             );
         }
         ui.canvas(w, h).paint(|p| {
-            for edge in edges(s.selection) {
-                p.rect(rect(edge), Color::hex(color));
+            if s.selection.width > 0 && s.selection.height > 0 {
+                for edge in edges(s.selection, active.scale) {
+                    p.rect(rect(edge), Color::hex(color));
+                }
             }
         });
-        ui.column()
-            .offset(bar.x, bar.y)
-            .size(bar.w, bar.h)
-            .bg_surface()
-            .p(5)
-            .gap(3)
-            .children(|ui| {
-                ui.row().items_center().gap(4).children(|ui| {
-                    ui.text(format!("● {:02}:{:02}", seconds / 60, seconds % 60))
-                        .text_color(Color::hex(color));
-                    for (label, enabled, choice) in [
-                        (primary, ready || s.running(), Action::Primary),
-                        (
-                            if s.audio { "录音 开" } else { "录音 关" },
-                            ready,
-                            Action::Audio,
-                        ),
-                        (
-                            if s.cursor { "鼠标 开" } else { "鼠标 关" },
-                            ready,
-                            Action::Cursor,
-                        ),
-                        (
-                            if s.running() {
-                                "停止并保存"
-                            } else {
-                                "保存 MP4"
-                            },
-                            s.can_save(),
-                            Action::Save,
-                        ),
-                        (if ready { "取消" } else { "丢弃" }, true, Action::Cancel),
-                    ] {
-                        if ui
-                            .button(label)
-                            .small()
-                            .disabled(!enabled || s.saving)
-                            .clicked()
-                        {
-                            action = Some(choice);
+        let mut theme = capture_bar::theme();
+        theme.font_size = 12.;
+        ui.with_theme(theme, |ui| {
+            capture_bar::surface(ui, bar, |ui| {
+                ui.row().w_fill().items_center().gap(8).children(|ui| {
+                    ui.row()
+                        .size(7, 7)
+                        .rounded(4)
+                        .bg(Color::hex(dot))
+                        .children(|_| {});
+                    ui.text(format!("{:02}:{:02}", seconds / 60, seconds % 60));
+                    ui.text(s.error.as_deref().unwrap_or(status))
+                        .w_fill()
+                        .truncate()
+                        .text_color(Color::hex(if s.error.is_some() {
+                            0xb42318
+                        } else {
+                            0x171717
+                        }))
+                        .tooltip(s.error.as_deref().unwrap_or(hint));
+                    if capture_bar::tool_button(
+                        ui,
+                        Some(if s.audio { I::Mic } else { I::MicOff }),
+                        if s.audio {
+                            "录音已开启：系统声音和麦克风 · 开始前设置"
+                        } else {
+                            "录音已关闭 · 开始前设置"
+                        },
+                        s.audio,
+                        !ready || s.saving,
+                        None,
+                        None,
+                    ) {
+                        action = Some(Action::Audio);
+                    }
+                    if capture_bar::tool_button(
+                        ui,
+                        Some(I::Navigation),
+                        if s.cursor {
+                            "录制鼠标已开启 · 开始前设置"
+                        } else {
+                            "录制鼠标已关闭 · 开始前设置"
+                        },
+                        s.cursor,
+                        !ready || s.saving,
+                        None,
+                        None,
+                    ) {
+                        action = Some(Action::Cursor);
+                    }
+                    if let Some((icon, label, tip)) = primary {
+                        if capture_bar::labeled_tool_button(ui, icon, label, tip, false, s.saving) {
+                            action = Some(Action::Primary);
                         }
                     }
+                    let (icon, label, tip) = if ready {
+                        (I::Stop, "完成", "开始录制后可完成并保存")
+                    } else if s.running() {
+                        (I::Stop, "完成", "停止并保存 · Esc 仅停止")
+                    } else {
+                        (I::Download, "保存", "保存 MP4")
+                    };
+                    if capture_bar::labeled_tool_button(
+                        ui,
+                        icon,
+                        label,
+                        tip,
+                        false,
+                        s.saving || !s.can_save(),
+                    ) {
+                        action = Some(Action::Save);
+                    }
+                    if capture_bar::tool_button(
+                        ui,
+                        Some(I::Close),
+                        if ready {
+                            "退出录屏准备"
+                        } else {
+                            "丢弃本次录制"
+                        },
+                        false,
+                        s.saving,
+                        None,
+                        None,
+                    ) {
+                        action = Some(Action::Cancel);
+                    }
                 });
-                if let Some(error) = &s.error {
-                    ui.text(error).text_color(Color::hex(0xdc2626));
-                } else if s.saving {
-                    ui.text("正在保存…");
-                } else if ready {
-                    ui.text("录音包含系统声音和麦克风 · 鼠标开关控制指针录制");
-                } else if s.running() {
-                    ui.text(format!("{status} · Esc 停止并保留视频"));
-                } else {
-                    ui.text(status);
-                }
             });
+        });
     });
     action
 }
@@ -336,9 +434,42 @@ pub(crate) fn show(ui: &mut Ui, active: &mut ActiveCapture) {
         s.poll();
         ui.request_repaint_after(Duration::from_millis(200));
     }
+    #[cfg(windows)]
+    if !active.demo && s.last_screen_check.elapsed() >= Duration::from_millis(400) {
+        s.last_screen_check = Instant::now();
+        if !platform::same_screen(active.screen, active.scale) {
+            if s.phase == Phase::Ready {
+                restore(ui, active);
+                ui.request_close();
+                return;
+            }
+            if s.running() {
+                let message = "显示器布局已变化，录制已停止，请保存";
+                if let Some(rec) = &mut s.recorder {
+                    rec.interrupt(message);
+                    s.poll();
+                }
+                s.error.get_or_insert_with(|| message.into());
+            }
+            match platform::fallback_screen().and_then(|(screen, scale)| {
+                let bar = recovery_toolbar(screen, scale);
+                surface::move_overlay_to_screen(ui, screen)?;
+                surface::apply_keep_regions(ui, screen, &[bar])?;
+                Ok((screen, scale, bar))
+            }) {
+                Ok((screen, scale, bar)) => {
+                    active.screen = screen;
+                    active.scale = scale;
+                    s.selection = CaptureRect::default();
+                    s.toolbar = bar;
+                    ui.request_repaint_after(Duration::ZERO);
+                }
+                Err(e) => s.error = Some(e),
+            }
+        }
+    }
     let escape = ui.take_key(Key::Escape);
     // Clicking through the overlay transfers keyboard focus to the desktop.
-    // Require a release between stopping and discarding the recording.
     #[cfg(windows)]
     let escape = if !active.demo {
         use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE};
@@ -362,7 +493,9 @@ pub(crate) fn show(ui: &mut Ui, active: &mut ActiveCapture) {
                                 ui.request_close();
                                 return;
                             }
-                            Err(e) => s.error = Some(format!("保存失败：{e}")),
+                            Err(e) => {
+                                s.error = Some(format!("无法保存录屏，内容已保留，请重试：{e}"))
+                            }
                         }
                     }
                 }
@@ -371,12 +504,14 @@ pub(crate) fn show(ui: &mut Ui, active: &mut ActiveCapture) {
             }
         }
     } else if escape {
-        if s.running() {
-            s.stop();
-        } else {
-            restore(ui, active);
-            ui.request_close();
-            return;
+        match handle_escape(s.phase) {
+            EscapeEffect::Exit => {
+                restore(ui, active);
+                ui.request_close();
+                return;
+            }
+            EscapeEffect::Stop => s.stop(),
+            EscapeEffect::Ignore => {}
         }
     }
     let Some(action) = controls(ui, active, active.recording.as_ref().unwrap()) else {
@@ -397,6 +532,7 @@ pub(crate) fn show(ui: &mut Ui, active: &mut ActiveCapture) {
             return;
         }
         Action::Save => {
+            s.error = None;
             if s.running() {
                 s.stop();
             }
@@ -413,4 +549,24 @@ pub(crate) fn show(ui: &mut Ui, active: &mut ActiveCapture) {
         }
     }
     ui.request_repaint_after(Duration::ZERO);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn escape_effect_preserves_stopped_and_failed_recordings() {
+        assert!(matches!(handle_escape(Phase::Ready), EscapeEffect::Exit));
+        assert!(matches!(
+            handle_escape(Phase::Recording),
+            EscapeEffect::Stop
+        ));
+        assert!(matches!(handle_escape(Phase::Paused), EscapeEffect::Stop));
+        assert!(matches!(
+            handle_escape(Phase::Stopped),
+            EscapeEffect::Ignore
+        ));
+        assert!(matches!(handle_escape(Phase::Failed), EscapeEffect::Ignore));
+    }
 }

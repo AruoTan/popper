@@ -1,6 +1,6 @@
 use cpui::Ui;
 use image::RgbaImage;
-use popper_core::capture::CaptureRect;
+use popper_core::capture::{CapturePoint, CaptureRect};
 
 #[cfg(windows)]
 mod native {
@@ -15,6 +15,19 @@ mod native {
         UI::Input::KeyboardAndMouse::GetActiveWindow,
     };
 
+    pub fn secondary_button_down() -> bool {
+        use windows::Win32::UI::{
+            Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON},
+            WindowsAndMessaging::{GetSystemMetrics, SM_SWAPBUTTON},
+        };
+        let vk = if unsafe { GetSystemMetrics(SM_SWAPBUTTON) } == 0 {
+            VK_RBUTTON
+        } else {
+            VK_LBUTTON
+        };
+        unsafe { GetAsyncKeyState(vk.0 as i32) < 0 }
+    }
+
     pub fn hwnd_from_ui(ui: &Ui<'_>) -> Option<isize> {
         let RawWindowHandle::Win32(h) = ui.window_handle().ok()?.as_raw() else {
             return None;
@@ -26,7 +39,71 @@ mod native {
             .map(|h| HWND(h as *mut _))
             .ok_or_else(|| "截图窗口句柄不可用".into())
     }
-    pub fn configure_overlay(ui: &Ui<'_>) {
+    pub fn move_overlay_to_screen(ui: &Ui<'_>, screen: CaptureRect) -> Result<(), String> {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            HWND_TOPMOST, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetWindowPos,
+        };
+        let hwnd = window(ui)?;
+        unsafe {
+            SetWindowPos(
+                hwnd,
+                Some(HWND_TOPMOST),
+                screen.x,
+                screen.y,
+                screen.width as i32,
+                screen.height as i32,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            )
+        }
+        .map_err(|e| format!("移动录屏窗口失败：{e}"))
+    }
+
+    pub fn ensure_overlay_bounds(ui: &Ui<'_>, screen: CaptureRect) {
+        use windows::Win32::{
+            Foundation::RECT,
+            UI::WindowsAndMessaging::{
+                GetWindowRect, HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOACTIVATE, SetWindowPos,
+            },
+        };
+        let Ok(hwnd) = window(ui) else { return };
+        let width = screen.width as i32;
+        let height = screen.height as i32;
+        let target = RECT {
+            left: screen.x,
+            top: screen.y,
+            right: screen.x + width,
+            bottom: screen.y + height,
+        };
+        // Crossing monitors can synchronously resize the window via WM_DPICHANGED.
+        for _ in 0..2 {
+            let mut rect = RECT::default();
+            if unsafe { GetWindowRect(hwnd, &mut rect) }.is_ok() && rect == target {
+                return;
+            }
+            if let Err(error) = unsafe {
+                SetWindowPos(
+                    hwnd,
+                    Some(HWND_TOPMOST),
+                    screen.x,
+                    screen.y,
+                    width,
+                    height,
+                    SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                )
+            } {
+                eprintln!("调整截图窗口失败：{error}");
+                return;
+            }
+        }
+    }
+
+    pub fn configure_overlay(ui: &Ui<'_>, screen: CaptureRect) {
+        ensure_overlay_bounds(ui, screen);
+        present_overlay(ui);
+        ensure_overlay_bounds(ui, screen);
+    }
+
+    pub fn present_overlay(ui: &Ui<'_>) {
         if let Ok(hwnd) = window(ui) {
             // initial=true also calls configure_capture_surface before showing the overlay.
             if let Err(error) = platform::present_capture(hwnd, true) {
@@ -112,8 +189,36 @@ mod native {
             eprintln!("{error}");
         }
     }
-    pub fn copy_rgba_to_clipboard(rgba: &RgbaImage) -> Result<(), String> {
-        let owner = unsafe { GetActiveWindow() };
+    pub fn drag_pin(
+        ui: &Ui<'_>,
+        anchor: Option<CapturePoint>,
+    ) -> Result<Option<(CapturePoint, CaptureRect)>, String> {
+        use windows::Win32::{Foundation::RECT, UI::WindowsAndMessaging::GetWindowRect};
+        let hwnd = window(ui)?;
+        let Some(anchor) = platform::drag_pin(hwnd, anchor)? else {
+            return Ok(None);
+        };
+        let mut rect = RECT::default();
+        unsafe { GetWindowRect(hwnd, &mut rect) }.map_err(|e| e.to_string())?;
+        let bounds = CaptureRect {
+            x: rect.left,
+            y: rect.top,
+            width: (rect.right - rect.left).max(1) as u32,
+            height: (rect.bottom - rect.top).max(1) as u32,
+        };
+        Ok(Some((anchor, bounds)))
+    }
+    pub fn configure_pin_surface(ui: &Ui<'_>) {
+        if let Ok(hwnd) = window(ui) {
+            platform::configure_capture_surface(hwnd);
+        }
+    }
+    #[allow(dead_code)]
+    pub fn is_foreground(ui: &Ui<'_>) -> bool {
+        window(ui).and_then(platform::is_foreground).unwrap_or(true)
+    }
+    pub fn copy_rgba_to_clipboard_for(ui: &Ui<'_>, rgba: &RgbaImage) -> Result<(), String> {
+        let owner = window(ui).unwrap_or_else(|_| unsafe { GetActiveWindow() });
         if owner.0.is_null() {
             return Err("未找到可用于复制图片的活动窗口".into());
         }
@@ -131,10 +236,19 @@ mod native {
 #[cfg(not(windows))]
 mod native {
     use super::*;
+    pub fn secondary_button_down() -> bool {
+        false
+    }
     pub fn hwnd_from_ui(_: &Ui<'_>) -> Option<isize> {
         None
     }
-    pub fn configure_overlay(_: &Ui<'_>) {}
+    #[allow(dead_code)]
+    pub fn move_overlay_to_screen(_: &Ui<'_>, _: CaptureRect) -> Result<(), String> {
+        Ok(())
+    }
+    pub fn ensure_overlay_bounds(_: &Ui<'_>, _: CaptureRect) {}
+    pub fn configure_overlay(_: &Ui<'_>, _: CaptureRect) {}
+    pub fn present_overlay(_: &Ui<'_>) {}
     pub fn set_exclude_from_capture(_: &Ui<'_>, _: bool) -> Result<(), String> {
         Ok(())
     }
@@ -147,7 +261,18 @@ mod native {
         Ok(())
     }
     pub fn clear_passthrough_hole(_: &Ui<'_>) {}
-    pub fn copy_rgba_to_clipboard(_: &RgbaImage) -> Result<(), String> {
+    pub fn drag_pin(
+        _: &Ui<'_>,
+        _: Option<CapturePoint>,
+    ) -> Result<Option<(CapturePoint, CaptureRect)>, String> {
+        Ok(None)
+    }
+    pub fn configure_pin_surface(_: &Ui<'_>) {}
+    #[allow(dead_code)]
+    pub fn is_foreground(_: &Ui<'_>) -> bool {
+        true
+    }
+    pub fn copy_rgba_to_clipboard_for(_: &Ui<'_>, _: &RgbaImage) -> Result<(), String> {
         Err("仅 Windows 支持复制截图到剪贴板".into())
     }
     pub fn read_rgba_from_clipboard() -> Result<Option<RgbaImage>, String> {

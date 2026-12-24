@@ -121,15 +121,27 @@ fn primitives(item: &CaptureAnnotation, bounds: (u32, u32), mut emit: impl FnMut
         }
         AnnotationTool::Mosaic => {
             let block = (width * 4.).max(8.).round() as u32;
-            let right = (a.0.max(b.0).ceil() as u32).min(bounds.0);
-            let bottom = (a.1.max(b.1).ceil() as u32).min(bounds.1);
-            for y in (a.1.min(b.1) as u32..bottom).step_by(block as usize) {
-                for x in (a.0.min(b.0) as u32..right).step_by(block as usize) {
+            let Some((x0, y0, right, bottom)) = mosaic_bounds(a, b, bounds) else {
+                return;
+            };
+            for y in (y0..bottom).step_by(block as usize) {
+                for x in (x0..right).step_by(block as usize) {
                     emit(Block(x, y, block.min(right - x), block.min(bottom - y)));
                 }
             }
         }
     }
+}
+
+fn mosaic_bounds(a: Point, b: Point, bounds: (u32, u32)) -> Option<(u32, u32, u32, u32)> {
+    let x0 = a.0.min(b.0).max(0.) as u32;
+    let y0 = a.1.min(b.1).max(0.) as u32;
+    let right = (a.0.max(b.0).max(0.).ceil() as u32).min(bounds.0);
+    let bottom = (a.1.max(b.1).max(0.).ceil() as u32).min(bounds.1);
+    if x0 >= right || y0 >= bottom {
+        return None;
+    }
+    Some((x0, y0, right, bottom))
 }
 
 fn average(img: &RgbaImage, x: u32, y: u32, w: u32, h: u32) -> [u8; 4] {
@@ -144,15 +156,39 @@ fn average(img: &RgbaImage, x: u32, y: u32, w: u32, h: u32) -> [u8; 4] {
     sum.map(|n| (n / (u64::from(w) * u64::from(h))) as u8)
 }
 
-pub fn paint_annotations(
+pub fn paint_annotations<'a>(
     painter: &mut Painter<'_>,
     base: &RgbaImage,
-    items: &[CaptureAnnotation],
+    items: impl Iterator<Item = &'a CaptureAnnotation> + Clone,
     scale: f32,
     origin: Point,
 ) {
     let at = |(x, y): Point| (origin.0 + x * scale, origin.1 + y * scale);
-    for item in items {
+    // Keep earlier block colors so overlapping mosaics retain their original sampling grid.
+    let mut blocks = Vec::new();
+    for (index, item) in items.clone().enumerate() {
+        let mut patch = None;
+        if matches!(item.tool, AnnotationTool::Mosaic)
+            && index > 0
+            && let (Some(a), Some(b)) = (item.points.first(), item.points.last())
+            && let Some((x, y, right, bottom)) = mosaic_bounds(
+                (a.x as f32, a.y as f32),
+                (b.x as f32, b.y as f32),
+                base.dimensions(),
+            )
+        {
+            let mut img = image::imageops::crop_imm(base, x, y, right - x, bottom - y).to_image();
+            if let Err(error) = rasterize(
+                &mut img,
+                items.clone().take(index),
+                base.dimensions(),
+                (x, y),
+                &blocks,
+            ) {
+                eprintln!("{error}");
+            }
+            patch = Some((img, x, y));
+        }
         let color = to_cpui_color(parse_hex_color(&item.color));
         let width = item.width as f32 * scale;
         primitives(item, base.dimensions(), |p| match p {
@@ -178,10 +214,15 @@ pub fn paint_annotations(
                 painter.text(Font::ui(size * scale), at(pos), line, color)
             }
             Primitive::Block(x, y, w, h) => {
+                let pixel = match &patch {
+                    Some((img, left, top)) => average(img, x - left, y - top, w, h),
+                    None => average(base, x, y, w, h),
+                };
+                blocks.push(pixel);
                 let pos = at((x as f32, y as f32));
                 painter.rect(
                     Rect::new(pos.0, pos.1, w as f32 * scale, h as f32 * scale),
-                    to_cpui_color(average(base, x, y, w, h)),
+                    to_cpui_color(pixel),
                 );
             }
         });
@@ -191,19 +232,22 @@ pub fn paint_annotations(
 // Scan only the strip around a segment, including its two round caps.
 fn stroke(img: &mut RgbaImage, a: Point, b: Point, r: f32, color: Rgba<u8>) {
     let r = r + 0.5; // Include the half-pixel antialias fringe.
+    if a.0.max(b.0) + r <= 0. || a.0.min(b.0) - r >= img.width() as f32 {
+        return;
+    }
     let (dx, dy) = (b.0 - a.0, b.1 - a.1);
     let len2 = dx * dx + dy * dy;
     let x_at = |y: f32| a.0 + dx * ((y - a.1) / dy).clamp(0., 1.);
-    let bottom = ((a.1.max(b.1) + r).ceil() as u32).min(img.height());
-    for y in (a.1.min(b.1) - r) as u32..bottom {
+    let bottom = ((a.1.max(b.1) + r).max(0.).ceil() as u32).min(img.height());
+    for y in (a.1.min(b.1) - r).max(0.) as u32..bottom {
         let py = y as f32 + 0.5;
         let (x0, x1) = if dy == 0. {
             (a.0, b.0)
         } else {
             (x_at(py - r), x_at(py + r))
         };
-        let right = ((x0.max(x1) + r).ceil() as u32).min(img.width());
-        for x in (x0.min(x1) - r) as u32..right {
+        let right = ((x0.max(x1) + r).max(0.).ceil() as u32).min(img.width());
+        for x in (x0.min(x1) - r).max(0.) as u32..right {
             let (u, v) = (x as f32 + 0.5 - a.0, py - a.1);
             let t = if len2 == 0. {
                 0.
@@ -223,10 +267,10 @@ fn stroke(img: &mut RgbaImage, a: Point, b: Point, r: f32, color: Rgba<u8>) {
 }
 
 fn triangle(img: &mut RgbaImage, a: Point, b: Point, c: Point, color: Rgba<u8>) {
-    let right = (a.0.max(b.0).max(c.0).ceil() as u32).min(img.width());
-    let bottom = (a.1.max(b.1).max(c.1).ceil() as u32).min(img.height());
-    for y in a.1.min(b.1).min(c.1) as u32..bottom {
-        for x in a.0.min(b.0).min(c.0) as u32..right {
+    let right = (a.0.max(b.0).max(c.0).max(0.).ceil() as u32).min(img.width());
+    let bottom = (a.1.max(b.1).max(c.1).max(0.).ceil() as u32).min(img.height());
+    for y in a.1.min(b.1).min(c.1).max(0.) as u32..bottom {
+        for x in a.0.min(b.0).min(c.0).max(0.) as u32..right {
             if [(a, b), (b, c), (c, a)].iter().all(|&(p, q)| {
                 (q.0 - p.0) * (y as f32 + 0.5 - p.1) >= (q.1 - p.1) * (x as f32 + 0.5 - p.0)
             }) {
@@ -258,16 +302,25 @@ impl cpui::App for TextMask {
     }
 }
 
-fn draw_text(img: &mut RgbaImage, pos: Point, size: f32, line: &str, color: Rgba<u8>) {
-    let x = pos.0 as u32;
-    let y = pos.1 as u32;
+fn draw_text(
+    img: &mut RgbaImage,
+    pos: Point,
+    size: f32,
+    line: &str,
+    color: Rgba<u8>,
+) -> Result<(), String> {
+    let x = pos.0.max(0.) as u32;
+    let y = pos.1.max(0.) as u32;
     if x >= img.width() || y >= img.height() || pos.1 + size * 2. <= 0. {
-        return;
+        return Ok(());
     }
     let w = img.width() - x;
-    let h = (img.height() - y).min((size * 2.).ceil() as u32);
+    let h = (img.height() - y).min(((pos.1 + size * 2.).max(0.).ceil() as u32).saturating_sub(y));
+    if w == 0 || h == 0 {
+        return Ok(());
+    }
     let Ok(mut target) = cpui::Offscreen::new_transparent(w as f32, h as f32, 1.) else {
-        return;
+        return Err("无法创建文字渲染表面，请缩小选区或重试".into());
     };
     let mut mask = TextMask {
         pos: (pos.0 - x as f32, pos.1 - y as f32),
@@ -285,25 +338,86 @@ fn draw_text(img: &mut RgbaImage, pos: Point, size: f32, line: &str, color: Rgba
             }
         }
     }
+    Ok(())
 }
 
-pub fn render_scene_rgba(base: &RgbaImage, items: &[CaptureAnnotation]) -> RgbaImage {
+pub fn render_scene_rgba<T: std::borrow::Borrow<CaptureAnnotation>>(
+    base: &RgbaImage,
+    items: &[T],
+) -> Result<RgbaImage, String> {
     let mut img = base.clone();
+    rasterize(
+        &mut img,
+        items.iter().map(|i| i.borrow()),
+        base.dimensions(),
+        (0, 0),
+        &[],
+    )?;
+    Ok(img)
+}
+
+fn rasterize<'a>(
+    img: &mut RgbaImage,
+    items: impl Iterator<Item = &'a CaptureAnnotation>,
+    bounds: (u32, u32),
+    (left, top): (u32, u32),
+    blocks: &[[u8; 4]],
+) -> Result<(), String> {
+    let local = |(x, y): Point| (x - left as f32, y - top as f32);
+    let mut cached = blocks.iter();
     for item in items {
         let color = Rgba(parse_hex_color(&item.color));
-        primitives(item, base.dimensions(), |p| match p {
-            Primitive::Line(a, b) => stroke(&mut img, a, b, item.width as f32 / 2., color),
-            Primitive::Head(a, b, c) => triangle(&mut img, a, b, c, color),
-            Primitive::Text(pos, size, line) => draw_text(&mut img, pos, size, line, color),
+        let mut result = Ok(());
+        primitives(item, bounds, |p| match p {
+            Primitive::Line(a, b) => stroke(img, local(a), local(b), item.width as f32 / 2., color),
+            Primitive::Head(a, b, c) => triangle(img, local(a), local(b), local(c), color),
+            Primitive::Text(pos, size, line) => {
+                if result.is_ok() {
+                    result = draw_text(img, local(pos), size, line, color);
+                }
+            }
             Primitive::Block(x, y, w, h) => {
-                let pixel = Rgba(average(&img, x, y, w, h));
-                for j in y..y + h {
-                    for i in x..x + w {
-                        img.put_pixel(i, j, pixel);
+                let pixel = cached
+                    .next()
+                    .copied()
+                    .unwrap_or_else(|| average(img, x, y, w, h));
+                for j in y.max(top)..(y + h).min(top + img.height()) {
+                    for i in x.max(left)..(x + w).min(left + img.width()) {
+                        img.put_pixel(i - left, j - top, Rgba(pixel));
                     }
                 }
             }
         });
+        result?;
     }
-    img
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use popper_core::capture::AnnotationPoint;
+
+    #[test]
+    fn render_scene_rgba_handles_partially_outside_annotations() {
+        let base = RgbaImage::new(16, 16);
+        let items = [
+            AnnotationTool::Rectangle,
+            AnnotationTool::Arrow,
+            AnnotationTool::Mosaic,
+        ]
+        .map(|tool| CaptureAnnotation {
+            id: format!("{tool:?}"),
+            tool,
+            points: vec![
+                AnnotationPoint { x: -4., y: 3. },
+                AnnotationPoint { x: 18., y: 17. },
+            ],
+            text: None,
+            color: "#ff0000".into(),
+            width: 2.,
+        });
+        let out = render_scene_rgba(&base, &items).unwrap();
+        assert_eq!(out.dimensions(), (16, 16));
+    }
 }

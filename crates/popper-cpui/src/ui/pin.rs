@@ -1,15 +1,22 @@
-use crate::capture::{save_rgba_to_path, scene, session::PinWindowState as Pin, surface};
-use cpui::{Color, FileDialog, FileDialogOutcome, Key, Painter, Rect, Shortcut, Ui};
+use crate::capture::{
+    annotations::{self, TextDraft, hit_annotation, translate_annotation},
+    save_rgba_to_path, scene,
+    session::PinWindowState as Pin,
+    surface,
+};
+use cpui::{Color, FileDialog, FileDialogOutcome, Key, Rect, Shortcut, Ui};
 use popper_core::capture::{AnnotationPoint, AnnotationTool, CaptureAnnotation, CaptureTool};
 use std::time::{Duration, Instant};
 
+pub const SHADOW_PAD: f32 = 16.;
 const SAVE: &str = "pin-png";
 
-fn output(pin: &Pin) -> std::borrow::Cow<'_, image::RgbaImage> {
+fn output(pin: &mut Pin) -> Result<std::borrow::Cow<'_, image::RgbaImage>, String> {
+    pin.commit_text();
     if pin.annotations_visible && !pin.annotations.is_empty() {
-        std::borrow::Cow::Owned(scene::render_scene_rgba(&pin.rgba, &pin.annotations))
+        scene::render_scene_rgba(&pin.rgba, &pin.annotations.items).map(std::borrow::Cow::Owned)
     } else {
-        std::borrow::Cow::Borrowed(&pin.rgba)
+        Ok(std::borrow::Cow::Borrowed(&pin.rgba))
     }
 }
 
@@ -18,8 +25,8 @@ fn feedback(pin: &mut Pin, result: Result<(), String>, label: &'static str) {
     pin.interaction.notice = pin.error.is_none().then(|| (label, Instant::now()));
 }
 
-pub(super) fn copy(pin: &mut Pin) {
-    let result = surface::copy_rgba_to_clipboard(&output(pin));
+pub(super) fn copy(ui: &Ui<'_>, pin: &mut Pin) {
+    let result = output(pin).and_then(|image| surface::copy_rgba_to_clipboard_for(ui, &image));
     feedback(pin, result, "已复制");
 }
 
@@ -39,24 +46,62 @@ pub(super) fn commands(ui: &mut Ui, pin: &mut Pin, toolbar: bool) {
             FileDialogOutcome::Chosen(paths) => paths
                 .first()
                 .ok_or_else(|| "未选择文件".to_string())
-                .and_then(|path| save_rgba_to_path(&output(pin), path)),
+                .and_then(|path| save_rgba_to_path(output(pin)?.as_ref(), path)),
             FileDialogOutcome::Cancelled => return,
             _ => Err("无法打开保存对话框".into()),
         };
         feedback(pin, result, "已保存");
         ui.waker().wake();
     }
-    if ui.take_key(Key::Escape) {
+    if toolbar && pin.color_picker_open {
+        if ui.take_key(Key::Escape) {
+            pin.color_picker_open = false;
+        }
+        return;
+    }
+    let can_export = (pin.interaction.text.is_none() || toolbar)
+        && pin.interaction.draft.is_none()
+        && pin.interaction.object_drag.is_none();
+    let destroy = pin.interaction.text.is_none()
+        && (ui.shortcut_pressed(Shortcut::new(Key::Escape).shift())
+            || ui.shortcut_pressed(Shortcut::command('w').shift()));
+    if destroy {
+        ui.take_key(Key::Escape);
+        pin.interaction.destroy = true;
+        pin.interaction.closing = true;
+        ui.request_repaint();
+    } else if pin.interaction.text.is_none() && ui.shortcut_pressed(Shortcut::command('w')) {
+        pin.interaction.destroy = false;
+        pin.interaction.closing = true;
+        ui.request_repaint();
+    } else if can_export && ui.shortcut_pressed(Shortcut::command('c')) {
+        copy(ui, pin);
+        ui.request_repaint();
+    } else if can_export && ui.shortcut_pressed(Shortcut::command('s')) {
+        save(ui);
+    } else if ui.take_key(Key::Escape) {
         if pin.interaction.text.take().is_none() {
             if toolbar {
                 pin.hide_toolbar();
             } else {
+                pin.interaction.destroy = false;
                 pin.interaction.closing = true;
             }
         }
         ui.request_repaint();
     }
-    if pin.interaction.text.is_none() && pin.interaction.draft.is_none() {
+    if pin.toolbar_visible
+        && pin.annotations_visible
+        && pin.interaction.text.is_none()
+        && pin.interaction.draft.is_none()
+        && pin.interaction.object_drag.is_none()
+    {
+        if (ui.take_key(Key::Delete) || ui.take_key(Key::Backspace))
+            && let Some(id) = pin.selected_annotation.take()
+        {
+            pin.annotations.delete_by_id(&id);
+            pin.interaction.last_click = None;
+        }
         if ui.take_key(Key::Undo) {
             history(pin, false)
         }
@@ -65,80 +110,51 @@ pub(super) fn commands(ui: &mut Ui, pin: &mut Pin, toolbar: bool) {
         }
     }
 }
-fn outline(p: &mut Painter, r: Rect, c: Color) {
-    let (l, t, b, right) = (r.x, r.y, r.y + r.h, r.x + r.w);
-    for (from, to) in [
-        ((l, t), (right, t)),
-        ((right, t), (right, b)),
-        ((right, b), (l, b)),
-        ((l, b), (l, t)),
-    ] {
-        p.line(from, to, 2., c);
-    }
-}
-
 pub(super) fn history(a: &mut Pin, redo: bool) {
-    let (from, to) = if redo {
-        (&mut a.redo_stack, &mut a.annotations)
-    } else {
-        (&mut a.annotations, &mut a.redo_stack)
-    };
-    if let Some(item) = from.pop() {
-        to.push(item)
+    if a.interaction.text.is_some()
+        || a.interaction.draft.is_some()
+        || a.interaction.object_drag.is_some()
+    {
+        return;
     }
+    if redo {
+        a.annotations.redo();
+    } else {
+        a.annotations.undo();
+    }
+    a.selected_annotation = None;
+    a.interaction.last_click = None;
 }
 
-fn item(
-    pin: &Pin,
-    tool: AnnotationTool,
-    start: AnnotationPoint,
-    text: Option<String>,
-) -> CaptureAnnotation {
+fn item(pin: &Pin, tool: AnnotationTool, start: AnnotationPoint) -> CaptureAnnotation {
     CaptureAnnotation {
         id: uuid::Uuid::new_v4().to_string(),
         tool,
         points: vec![start],
         color: pin.color.clone(),
         width: pin.line_width.into(),
-        text,
+        text: None,
     }
 }
 fn commit(pin: &mut Pin, annotation: CaptureAnnotation) {
     pin.annotations.push(annotation);
-    pin.redo_stack.clear();
-    pin.annotations_visible = true;
 }
-fn editor(ui: &mut Ui, pin: &mut Pin, w: f32, h: f32, scale: f32) {
-    let Some((anchor, text)) = &mut pin.interaction.text else {
+fn editor(ui: &mut Ui, pin: &mut Pin, img_w: f32, img_h: f32, scale: f32, already_open: bool) {
+    let Some(draft) = &mut pin.interaction.text else {
         return;
     };
-    let width = w.min(290.);
-    let x = (anchor.x as f32 * scale).min(w - width);
-    let y = (anchor.y as f32 * scale).min((h - 40.).max(0.));
-    let submit = ui.input().preedit.is_empty() && ui.take_key(Key::Enter);
-    ui.row()
-        .offset(x, y)
-        .size(width, 40.)
-        .p(4)
-        .bg_surface()
-        .children(|ui| {
-            let response = ui
-                .text_input(text)
-                .autofocus()
-                .placeholder("输入文字")
-                .w_fill()
-                .response();
-            ui.focus(&response);
-        });
-    if submit && let Some((anchor, text)) = pin.interaction.text.take() {
-        if !text.trim().is_empty() {
-            commit(pin, item(pin, AnnotationTool::Text, anchor, Some(text)));
-        }
+    let ew = (img_w - 8.).clamp(160., 310.).min(img_w.max(1.));
+    let eh = (img_h - 8.).clamp(96., 152.).min(img_h.max(1.));
+    let x = SHADOW_PAD + (draft.point.x as f32 * scale).clamp(0., img_w - ew);
+    let y = SHADOW_PAD + (draft.point.y as f32 * scale).clamp(0., img_h - eh);
+    let submit = super::capture_bar::text_editor(ui, draft, Rect::new(x, y, ew, eh), already_open);
+    if submit {
+        pin.commit_text();
         ui.request_repaint();
     }
 }
 fn menu(ui: &mut Ui, pin: &mut Pin, (x, y): (f32, f32), w: f32, h: f32) {
-    let (mw, mh) = (w.min(166.), h.min(310.));
+    let (mw, mh) = (w.min(166.), h.min(238.));
     let r = Rect::new(x.min(w - mw).max(0.), y.min(h - mh).max(0.), mw, mh);
     if ui.input().pressed && ui.input().pointer.is_some_and(|(x, y)| !r.contains(x, y)) {
         pin.interaction.menu = None;
@@ -154,44 +170,39 @@ fn menu(ui: &mut Ui, pin: &mut Pin, (x, y): (f32, f32), w: f32, h: f32) {
         .children(|ui| {
             ui.scroll().w_fill().h_fill().children(|ui| {
                 ui.column().gap(2).w_fill().children(|ui| {
-                    let mut action = |name: &str| ui.button(name).small().w_fill().clicked();
-                    if action(if pin.toolbar_visible {
-                        "收起工具条"
-                    } else {
-                        "展开工具条"
-                    }) {
+                    let action =
+                        |ui: &mut Ui, name: &str| ui.button(name).small().w_fill().clicked();
+                    let checked =
+                        |on: bool, label: &str| format!("{} {label}", if on { "✓" } else { " " });
+                    let copy_image = action(ui, "复制图像");
+                    let save_image = action(ui, "另存图像…");
+                    ui.separator();
+                    let toolbar = action(ui, &checked(pin.toolbar_visible, "显示工具条"));
+                    let annotations = action(ui, &checked(pin.annotations_visible, "显示标注"));
+                    let top = action(ui, &checked(pin.always_on_top, "保持置顶"));
+                    ui.separator();
+                    let close = action(ui, "关闭贴图");
+                    let destroy = action(ui, "彻底销毁");
+                    if copy_image {
+                        copy(ui, pin)
+                    } else if save_image {
+                        save(ui)
+                    } else if toolbar {
                         if pin.toolbar_visible {
-                            pin.hide_toolbar();
+                            pin.hide_toolbar()
                         } else {
-                            pin.toolbar_visible = true;
+                            pin.toolbar_visible = true
                         }
-                    } else if action(if pin.annotations_visible {
-                        "隐藏标注"
-                    } else {
-                        "显示标注"
-                    }) {
-                        pin.annotations_visible = !pin.annotations_visible
-                    } else if action(if pin.always_on_top {
-                        "取消置顶"
-                    } else {
-                        "置顶"
-                    }) {
+                    } else if annotations {
+                        pin.toggle_annotations_visible()
+                    } else if top {
                         pin.always_on_top = !pin.always_on_top;
                         ui.set_always_on_top(pin.always_on_top)
-                    } else if action("复制") {
-                        copy(pin)
-                    } else if action("保存 PNG") {
-                        save(ui)
-                    } else if action("关闭贴图") {
-                        pin.interaction.closing = true
+                    } else if close || destroy {
+                        pin.interaction.destroy = destroy;
+                        pin.interaction.closing = true;
                     } else {
                         done = false;
-                        for value in [100, 80, 60, 40] {
-                            if action(&format!("透明度 {value}%")) {
-                                pin.opacity = value as f64 / 100.;
-                                done = true;
-                            }
-                        }
                     }
                 });
             });
@@ -202,11 +213,48 @@ fn menu(ui: &mut Ui, pin: &mut Pin, (x, y): (f32, f32), w: f32, h: f32) {
     }
 }
 
-fn interact(ui: &mut Ui, pin: &mut Pin, scale: f32) {
+fn image_position(ui: &Ui, pin: &Pin) -> (f32, f32) {
+    ui.window_position()
+        .map(|(x, y)| (x + SHADOW_PAD, y + SHADOW_PAD))
+        .unwrap_or_else(|| {
+            let r = pin.logical_bounds();
+            (r.x, r.y)
+        })
+}
+fn apply_zoom(ui: &mut Ui, pin: &mut Pin, zoom: f64, (ax, ay): (f32, f32), image: Rect) {
+    let (w, h) = (image.w, image.h);
+    let (wx, wy) = image_position(ui, pin);
+    let scale = ui.scale_factor().max(1.) as f64;
+    pin.scale = scale;
+    let bounds = &mut pin.bounds;
+    pin.zoom = zoom.clamp(0.1, 4.);
+    bounds.width = (pin.rgba.width() as f64 * pin.zoom).round().max(1.) as u32;
+    bounds.height = (pin.rgba.height() as f64 * pin.zoom).round().max(1.) as u32;
+    bounds.x =
+        (wx as f64 * scale + (w as f64 * scale - bounds.width as f64) * ax as f64).round() as i32;
+    bounds.y =
+        (wy as f64 * scale + (h as f64 * scale - bounds.height as f64) * ay as f64).round() as i32;
+    let r = pin.logical_bounds();
+    ui.set_window_position(r.x - SHADOW_PAD, r.y - SHADOW_PAD);
+    ui.set_window_size(r.w + 2. * SHADOW_PAD, r.h + 2. * SHADOW_PAD);
+    ui.request_repaint();
+}
+
+fn interact(ui: &mut Ui, pin: &mut Pin, scale: f32, image: Rect) {
     let input = ui.input();
+    let outside = input.pointer.is_some_and(|(x, y)| !image.contains(x, y));
+    if outside
+        && !input.cancel
+        && pin.interaction.moving.is_none()
+        && pin.interaction.draft.is_none()
+        && pin.interaction.object_drag.is_none()
+    {
+        return;
+    }
     if input.cancel || input.secondary {
         pin.interaction.moving = None;
         pin.interaction.draft = None;
+        pin.interaction.object_drag = None;
         if input.secondary && pin.interaction.text.is_none() {
             pin.interaction.menu = if pin.interaction.menu.is_some() {
                 None
@@ -219,30 +267,99 @@ fn interact(ui: &mut Ui, pin: &mut Pin, scale: f32) {
     if pin.interaction.menu.is_some() || pin.interaction.text.is_some() {
         return;
     }
-    if pin.interaction.moving.is_none() && pin.interaction.draft.is_none() {
-        let zoom = match input.text.as_str() {
-            "0" => 1.,
-            "+" | "=" => pin.zoom + 0.1,
-            "-" => pin.zoom - 0.1,
-            _ if input.scroll != 0. => pin.zoom + 0.1 * input.scroll.signum() as f64,
-            _ => pin.zoom,
-        }
-        .clamp(0.25, 4.);
-        if zoom != pin.zoom {
-            pin.zoom = zoom;
-            pin.bounds.width = (pin.rgba.width() as f64 * zoom).round().max(1.) as u32;
-            pin.bounds.height = (pin.rgba.height() as f64 * zoom).round().max(1.) as u32;
-            ui.set_window_size(pin.bounds.width as f32, pin.bounds.height as f32);
+    let editing = pin.toolbar_visible && pin.annotations_visible;
+    let center = (0.5, 0.5);
+    if input.middle_pressed {
+        pin.interaction.moving = None;
+        pin.interaction.draft = None;
+        pin.interaction.object_drag = None;
+        pin.interaction.last_click = None;
+        pin.opacity = 1.;
+        apply_zoom(ui, pin, 1., center, image);
+        return;
+    }
+    if pin.interaction.moving.is_none()
+        && pin.interaction.draft.is_none()
+        && pin.interaction.object_drag.is_none()
+    {
+        if input.scroll != 0. && input.command {
+            pin.opacity = ((pin.opacity - input.scroll.signum() as f64 * 0.1).clamp(0.1, 1.) * 10.)
+                .round()
+                / 10.;
+            ui.request_repaint();
             return;
         }
+        let zoom = match input.text.as_str() {
+            "0" => Some(1.),
+            "+" | "=" => Some(pin.zoom * 1.1),
+            "-" => Some(pin.zoom / 1.1),
+            _ => None,
+        };
+        if let Some(zoom) = zoom {
+            apply_zoom(ui, pin, zoom, center, image);
+            return;
+        }
+        if input.scroll != 0. {
+            if editing
+                && pin.tool != CaptureTool::Select
+                && input.pointer.is_some_and(|(x, y)| image.contains(x, y))
+            {
+                pin.line_width =
+                    (pin.line_width as i32 - input.scroll.signum() as i32).clamp(1, 32) as u8;
+                ui.request_repaint();
+                return;
+            }
+            let anchor = input.pointer.map_or(center, |(x, y)| {
+                ((x - image.x) / image.w, (y - image.y) / image.h)
+            });
+            let factor = if input.scroll < 0. { 1.1 } else { 1. / 1.1 };
+            apply_zoom(ui, pin, pin.zoom * factor, anchor, image);
+            return;
+        }
+    }
+    if let Some((sx, sy, moved, native_anchor)) = pin.interaction.moving.clone() {
+        if !moved {
+            if !input.down || input.released {
+                pin.interaction.moving = None;
+                return;
+            }
+            let Some((px, py)) = input.pointer else {
+                return;
+            };
+            if (px - image.x - sx).hypot(py - image.y - sy) <= 4. {
+                return;
+            }
+            pin.interaction.last_click = None;
+        }
+        // Once dragging, the native button state remains available outside the window.
+        let Some(anchor) = native_anchor else {
+            ui.drag_window();
+            pin.interaction.moving = None;
+            return;
+        };
+        let Ok(Some((anchor, win_rect))) = surface::drag_pin(ui, Some(anchor)) else {
+            pin.interaction.moving = None;
+            return;
+        };
+        pin.scale = ui.scale_factor().max(1.) as f64;
+        let pad_px = (SHADOW_PAD as f64 * pin.scale).round() as i32;
+        let padding = (2 * pad_px).max(0) as u32;
+        pin.bounds.x = win_rect.x + pad_px;
+        pin.bounds.y = win_rect.y + pad_px;
+        pin.bounds.width = win_rect.width.saturating_sub(padding).max(1);
+        pin.bounds.height = win_rect.height.saturating_sub(padding).max(1);
+        pin.interaction.moving = Some((sx, sy, true, Some(anchor)));
+        ui.request_repaint_after(Duration::from_millis(8));
+        return;
     }
     let Some((x, y)) = input.pointer else {
         if !input.down {
             pin.interaction.draft = None;
-            pin.interaction.moving = None;
+            pin.interaction.object_drag = None;
         }
         return;
     };
+    let (x, y) = (x - image.x, y - image.y);
     let point = AnnotationPoint {
         x: (x / scale).clamp(0., (pin.rgba.width() - 1) as f32) as f64,
         y: (y / scale).clamp(0., (pin.rgba.height() - 1) as f32) as f64,
@@ -251,19 +368,61 @@ fn interact(ui: &mut Ui, pin: &mut Pin, scale: f32) {
         pin.error = None;
         pin.interaction.notice = None;
         use CaptureTool::*;
-        let tool = match if pin.toolbar_visible {
-            pin.tool.clone()
+        let tool = if editing { pin.tool.clone() } else { Select };
+        let now = Instant::now();
+        let double = pin
+            .interaction
+            .last_click
+            .take()
+            .is_some_and(|(time, (px, py))| {
+                now.duration_since(time) <= Duration::from_millis(350)
+                    && (x - px).hypot(y - py) <= 6.
+            });
+        let hit = if editing {
+            hit_annotation(&pin.annotations.items, scale, x, y)
         } else {
-            Select
-        } {
+            None
+        };
+        if double {
+            if let Some(text) = hit.filter(|hit| matches!(hit.tool, AnnotationTool::Text)) {
+                pin.selected_annotation = Some(text.id.clone());
+                pin.interaction.text = Some(TextDraft::edit(text));
+            } else if tool == Select {
+                pin.interaction.destroy = false;
+                pin.interaction.closing = true;
+            }
+            ui.request_repaint();
+            return;
+        }
+        pin.interaction.last_click = Some((now, (x, y)));
+        let tool = match tool {
             Select => {
-                if !input.released {
-                    pin.interaction.moving = Some((x, y))
+                pin.selected_annotation = hit.map(|hit| hit.id.clone());
+                if input.down && !input.released {
+                    if let Some(hit) = hit {
+                        pin.interaction.object_drag = Some((point, false, (**hit).clone()));
+                    } else {
+                        let native_anchor = surface::drag_pin(ui, None)
+                            .ok()
+                            .flatten()
+                            .map(|(anchor, _)| anchor);
+                        pin.interaction.moving = Some((x, y, false, native_anchor));
+                    }
                 }
                 return;
             }
             Text => {
-                pin.interaction.text = Some((point, String::new()));
+                if hit.is_some_and(|hit| matches!(hit.tool, AnnotationTool::Text)) {
+                    return;
+                }
+                pin.selected_annotation = None;
+                pin.interaction.text = Some(TextDraft {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    point,
+                    text: String::new(),
+                    color: pin.color.clone(),
+                    width: pin.line_width,
+                });
                 return;
             }
             Rectangle => AnnotationTool::Rectangle,
@@ -272,23 +431,41 @@ fn interact(ui: &mut Ui, pin: &mut Pin, scale: f32) {
             Pen => AnnotationTool::Pen,
             Mosaic => AnnotationTool::Mosaic,
         };
-        pin.interaction.draft = Some(item(pin, tool, point.clone(), None));
+        pin.selected_annotation = None;
+        pin.interaction.draft = Some(item(pin, tool, point.clone()));
     }
-    if let Some((sx, sy)) = pin.interaction.moving {
-        let (wx, wy) = ui
-            .window_position()
-            .unwrap_or((pin.bounds.x as f32, pin.bounds.y as f32));
-        pin.bounds.x = (wx + x - sx).round() as i32;
-        pin.bounds.y = (wy + y - sy).round() as i32;
-        if input.released || !input.down {
-            pin.interaction.moving = None;
+    if let Some((start, moved, original)) = &mut pin.interaction.object_drag {
+        let (dx, dy) = (point.x - start.x, point.y - start.y);
+        *moved |= dx.hypot(dy) > 4. / f64::from(scale);
+        if *moved {
+            pin.interaction.last_click = None;
+            pin.interaction.draft = Some(translate_annotation(original, dx, dy));
         }
-        ui.set_window_position(pin.bounds.x as f32, pin.bounds.y as f32);
+        if input.released || !input.down {
+            pin.interaction.object_drag = None;
+            if let Some(item) = pin.interaction.draft.take() {
+                pin.annotations.snapshot();
+                pin.annotations.replace_by_id(item);
+            }
+        }
     } else if let Some(mut draft) = pin.interaction.draft.take() {
         let pen = matches!(draft.tool, AnnotationTool::Pen);
-        if !pen {
-            draft.points.truncate(1)
-        }
+        let point = if pen {
+            point
+        } else {
+            draft.points.truncate(1);
+            let first = &draft.points[0];
+            annotations::constrained_end(
+                draft.tool.clone(),
+                (first.x, first.y),
+                (point.x, point.y),
+                input.shift,
+                (
+                    (pin.rgba.width() - 1) as f64,
+                    (pin.rgba.height() - 1) as f64,
+                ),
+            )
+        };
         if draft
             .points
             .last()
@@ -297,7 +474,14 @@ fn interact(ui: &mut Ui, pin: &mut Pin, scale: f32) {
             draft.points.push(point)
         }
         if input.released {
-            if pen || draft.points.len() > 1 {
+            // Keep a first click on text from covering it before the double click.
+            let text_click = pin.interaction.last_click.is_some_and(|(_, (sx, sy))| {
+                (x - sx).hypot(y - sy) <= 4.
+                    && hit_annotation(&pin.annotations.items, scale, sx, sy)
+                        .is_some_and(|hit| matches!(hit.tool, AnnotationTool::Text))
+            });
+            if !text_click && (pen || draft.points.len() > 1) {
+                pin.interaction.last_click = None;
                 commit(pin, draft)
             }
         } else if input.down {
@@ -307,55 +491,143 @@ fn interact(ui: &mut Ui, pin: &mut Pin, scale: f32) {
 }
 
 pub fn show(ui: &mut Ui, pin: &mut Pin) {
+    if ui.local_mut(
+        "pin-surface-configured",
+        || false,
+        |set| !std::mem::replace(set, true),
+    ) {
+        surface::configure_pin_surface(ui);
+    }
+    let prev_bounds = pin.bounds;
+    let prev_scale = pin.scale;
+    let prev_top = pin.always_on_top;
+    let prev_selected = pin.selected_annotation.clone();
+    let prev_visible = pin.annotations_visible;
+    let prev_width = pin.line_width;
     commands(ui, pin, false);
     let (w, h) = ui.window_size();
     if w <= 0. || h <= 0. {
         return;
     }
-    let scale = w / pin.rgba.width() as f32;
-    interact(ui, pin, scale);
+    let pad = SHADOW_PAD;
+    let img_w = (w - 2. * pad).max(1.);
+    let img_h = (h - 2. * pad).max(1.);
+    let scale = img_w / pin.rgba.width() as f32;
+    let already_open = pin.interaction.text.is_some();
+    interact(ui, pin, scale, Rect::new(pad, pad, img_w, img_h));
+    // The native window may still report its old position after zoom.
+    #[cfg(not(windows))]
+    if pin.interaction.moving.is_none()
+        && pin.bounds == prev_bounds
+        && let Some((x, y)) = ui.window_position()
+    {
+        pin.scale = ui.scale_factor().max(1.) as f64;
+        pin.bounds.x = ((x + pad) as f64 * pin.scale).round() as i32;
+        pin.bounds.y = ((y + pad) as f64 * pin.scale).round() as i32;
+    }
+    if !pin.toolbar_visible || !pin.annotations_visible {
+        pin.color_picker_open = false;
+    }
+    let progress = (pin.created_at.elapsed().as_secs_f32() / 0.28).min(1.);
+    let fade = (1. - (1. - progress).powi(3)) * pin.opacity as f32;
+    if progress < 1. {
+        ui.request_repaint_after(Duration::from_millis(16));
+    }
     ui.stack().size(w, h).children(|ui| {
-        ui.image(&pin.bitmap).size(w, h);
         ui.canvas(w, h).paint(|p| {
-            if pin.annotations_visible {
-                scene::paint_annotations(p, &pin.rgba, &pin.annotations, scale, (0., 0.));
-            }
-            if let Some(draft) = &pin.interaction.draft {
-                scene::paint_annotations(
-                    p,
-                    &pin.rgba,
-                    std::slice::from_ref(draft),
-                    scale,
-                    (0., 0.),
+            for (spread, alpha) in [(14., 0.025), (10., 0.04), (6., 0.07), (3., 0.11)] {
+                let mut path = cpui::Path::new();
+                path.rounded_rect(
+                    Rect::new(
+                        pad - spread,
+                        pad - spread + 2.,
+                        img_w + 2. * spread,
+                        img_h + 2. * spread,
+                    ),
+                    spread,
+                );
+                path.rounded_rect(Rect::new(pad, pad, img_w, img_h), 0.);
+                p.fill_path(
+                    &path,
+                    cpui::FillRule::EvenOdd,
+                    Color::hex(0x000000).alpha(alpha * fade),
                 );
             }
-            outline(
-                p,
-                Rect::new(1., 1., w - 2., h - 2.),
-                Color::hex(0x32d9ff).alpha(pin.opacity as f32),
-            );
         });
+        ui.stack()
+            .offset(pad, pad)
+            .size(img_w, img_h)
+            .opacity(pin.opacity as f32)
+            .children(|ui| {
+                ui.image(&pin.bitmap).size(img_w, img_h);
+                ui.canvas(img_w, img_h).paint(|p| {
+                    if pin.annotations_visible {
+                        pin.annotations.paint_editor(
+                            p,
+                            &pin.rgba,
+                            scale,
+                            pin.interaction.draft.as_ref(),
+                            pin.interaction.text.as_ref(),
+                        );
+                    }
+                });
+                if pin.toolbar_visible
+                    && pin.annotations_visible
+                    && pin.interaction.text.is_none()
+                    && let Some(id) = &pin.selected_annotation
+                    && let Some(bounds) =
+                        pin.annotations
+                            .selected_bounds(id, pin.interaction.draft.as_ref(), scale)
+                {
+                    ui.stack()
+                        .offset(bounds.x, bounds.y)
+                        .size(bounds.w, bounds.h)
+                        .border(1, Color::hex(0xda9b2d))
+                        .border_dashed()
+                        .children(|_| {});
+                }
+            });
         if let Some(message) = pin.error.as_deref().or_else(|| {
             pin.interaction
                 .notice
                 .filter(|(_, t)| t.elapsed() < Duration::from_secs(2))
                 .map(|(msg, _)| msg)
         }) {
-            ui.row()
-                .offset(6, 6)
-                .p(5)
-                .rounded(6)
-                .bg_surface()
-                .children(|ui| {
-                    ui.text(message);
-                });
-            if pin.error.is_none() {
+            if pin.error.is_some() {
+                ui.row()
+                    .offset(pad, pad)
+                    .p(8)
+                    .bg(Color::hex(0x7f2833).alpha(0.92))
+                    .children(|ui| {
+                        ui.text(message)
+                            .text_size(12)
+                            .text_color(Color::hex(0xffffff));
+                    });
+            } else {
+                ui.row()
+                    .offset(pad + 6., pad + 6.)
+                    .p(5)
+                    .rounded(6)
+                    .bg_surface()
+                    .children(|ui| {
+                        ui.text(message);
+                    });
                 ui.request_repaint_after(Duration::from_secs(2))
             }
         }
-        editor(ui, pin, w, h, scale);
+        editor(ui, pin, img_w, img_h, scale, already_open);
         if let Some(pos) = pin.interaction.menu {
             menu(ui, pin, pos, w, h)
         }
     });
+    if pin.toolbar_visible
+        && (pin.bounds != prev_bounds
+            || pin.scale != prev_scale
+            || pin.always_on_top != prev_top
+            || pin.selected_annotation != prev_selected
+            || pin.annotations_visible != prev_visible
+            || pin.line_width != prev_width)
+    {
+        ui.waker().wake();
+    }
 }

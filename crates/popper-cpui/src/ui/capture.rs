@@ -1,15 +1,18 @@
+use super::capture_bar::{self, tool_button};
 use crate::{
     app::PopperApp,
     capture::{
-        self, Output, scene,
+        self, Output,
+        annotations::{self, TextDraft, hit_annotation, translate_annotation},
+        scene,
         session::{ActiveCapture, CaptureMode, Drag},
     },
     platform,
 };
 use cpui::{Color, FileDialog, FileDialogOutcome, Font, IconName, Key, Painter, Rect, Ui};
 use popper_core::capture::{
-    AnnotationPoint, AnnotationTool, CaptureAnnotation, CaptureCandidate, CaptureColorFormat,
-    CapturePoint, CaptureRect, CaptureTool, color, hit_test,
+    AnnotationPoint, AnnotationTool, CaptureAnnotation, CaptureColorFormat, CapturePoint,
+    CaptureRect, CaptureTool, color,
 };
 use std::time::{Duration, Instant};
 
@@ -30,7 +33,6 @@ struct View {
     w: f32,
     h: f32,
     scale: f32,
-    button_height: f32,
 }
 
 impl View {
@@ -44,12 +46,8 @@ impl View {
     }
     fn pixel(&self, a: &ActiveCapture, (x, y): (f32, f32)) -> Pixel {
         (
-            (x / self.scale)
-                .floor()
-                .clamp(0., (a.screen.width - 1) as f32) as i32,
-            (y / self.scale)
-                .floor()
-                .clamp(0., (a.screen.height - 1) as f32) as i32,
+            (x / self.scale).round().clamp(0., a.screen.width as f32) as i32,
+            (y / self.scale).round().clamp(0., a.screen.height as f32) as i32,
         )
     }
 }
@@ -59,40 +57,6 @@ fn handle_at(r: Rect, (dx, dy): Pixel) -> (f32, f32) {
         r.x + r.w * (dx + 1) as f32 / 2.,
         r.y + r.h * (dy + 1) as f32 / 2.,
     )
-}
-
-fn hover(a: &mut ActiveCapture, (x, y): Pixel, scroll: f32) {
-    let mut items = vec![];
-    if let Some(t) = a.targets.iter().find(|t| t.rect.contains(x, y)) {
-        items.extend(t.controls.iter().filter(|c| c.rect.contains(x, y)).cloned());
-        items.push(CaptureCandidate {
-            rect: t.rect,
-            label: t.label.clone(),
-        });
-    }
-    items.push(CaptureCandidate {
-        rect: CaptureRect {
-            x: 0,
-            y: 0,
-            ..a.screen
-        },
-        label: "全屏".into(),
-    });
-    let chain = hit_test::candidate_chain(items, x, y);
-    if !chain
-        .iter()
-        .map(|c| c.rect)
-        .eq(a.hover_candidates.iter().map(|c| c.rect))
-    {
-        a.candidate_index = 0;
-    }
-    if scroll != 0. {
-        a.candidate_index = a
-            .candidate_index
-            .saturating_add_signed(if scroll < 0. { 1 } else { -1 })
-            .min(chain.len().saturating_sub(1));
-    }
-    a.hover_candidates = chain;
 }
 
 fn point((x, y): Pixel) -> AnnotationPoint {
@@ -118,49 +82,80 @@ fn annotation(
     }
 }
 
-fn begin(a: &mut ActiveCapture, v: &View, pos: (f32, f32), start: Pixel) {
-    let Some(r) = a.selection else {
-        a.drag = Some(Drag::Select(start));
-        return;
-    };
-    let inside = r.contains(start.0, start.1);
-    if a.tool == CaptureTool::Select {
-        let hit = HANDLES
-            .into_iter()
-            .filter_map(|h| {
-                let (x, y) = handle_at(v.rect(r), h);
-                let d = (pos.0 - x).hypot(pos.1 - y);
-                (d <= 7.).then_some((h, d))
-            })
-            .min_by(|a, b| a.1.total_cmp(&b.1));
-        if hit.is_some() || inside {
-            a.drag = Some(Drag::Adjust {
-                start,
-                rect: r,
-                handle: hit.map_or((0, 0), |h| h.0),
-            });
+fn edge(r: Rect, (x, y): (f32, f32)) -> Option<Pixel> {
+    let axis = |d: f32, len: f32| {
+        if d.abs().min((len - d).abs()) > 7. {
+            0
+        } else if d <= len / 2. {
+            -1
+        } else {
+            1
         }
-        return;
-    }
-    if !inside {
-        return;
-    }
-    let tool = match a.tool {
-        CaptureTool::Select => return,
-        CaptureTool::Text => {
-            a.drag = Some(Drag::Text(start));
-            return;
-        }
-        CaptureTool::Arrow => AnnotationTool::Arrow,
-        CaptureTool::Rectangle => AnnotationTool::Rectangle,
-        CaptureTool::Ellipse => AnnotationTool::Ellipse,
-        CaptureTool::Pen => AnnotationTool::Pen,
-        CaptureTool::Mosaic => AnnotationTool::Mosaic,
     };
-    a.draft_annotation = Some(annotation(a, tool, start, None));
-    a.drag = Some(Drag::Draw);
+    let h = (axis(x - r.x, r.w), axis(y - r.y, r.h));
+    (h != (0, 0) && x >= r.x - 7. && x <= r.x + r.w + 7. && y >= r.y - 7. && y <= r.y + r.h + 7.)
+        .then_some(h)
 }
 
+fn hit(a: &ActiveCapture, s: f32, (x, y): Pixel) -> Option<&CaptureAnnotation> {
+    hit_annotation(&a.annotations.items, s, x as f32 * s, y as f32 * s).map(AsRef::as_ref)
+}
+
+fn contains(r: CaptureRect, (x, y): Pixel) -> bool {
+    x >= r.x && y >= r.y && x <= r.x + r.width as i32 && y <= r.y + r.height as i32
+}
+fn begin(a: &mut ActiveCapture, v: &View, pos: (f32, f32), start: Pixel) {
+    let moved = false;
+    a.drag = Some(
+        if let Some(rect) = a.selection
+            && let Some(handle) = edge(v.rect(rect), pos)
+        {
+            Drag::Resize {
+                start,
+                moved,
+                rect,
+                handle,
+            }
+        } else if let Some(rect) = a.selection.filter(|r| contains(*r, start)) {
+            let tool = match a.tool {
+                CaptureTool::Select => {
+                    a.drag = Some(if let Some(original) = hit(a, v.scale, start).cloned() {
+                        a.selected_annotation = Some(original.id.clone());
+                        Drag::Object {
+                            start,
+                            moved,
+                            original,
+                        }
+                    } else {
+                        a.selected_annotation = None;
+                        Drag::Move { start, moved, rect }
+                    });
+                    return;
+                }
+                CaptureTool::Text => {
+                    a.text_draft = Some(TextDraft {
+                        id: uuid::Uuid::new_v4().to_string(),
+                        point: point(start),
+                        text: String::new(),
+                        color: a.color.clone(),
+                        width: a.line_width,
+                    });
+                    return;
+                }
+                CaptureTool::Arrow => AnnotationTool::Arrow,
+                CaptureTool::Rectangle => AnnotationTool::Rectangle,
+                CaptureTool::Ellipse => AnnotationTool::Ellipse,
+                CaptureTool::Pen => AnnotationTool::Pen,
+                CaptureTool::Mosaic => AnnotationTool::Mosaic,
+            };
+            a.draft_annotation = Some(annotation(a, tool, start, None));
+            Drag::Draw { start, moved }
+        } else {
+            a.selected_annotation = None;
+            Drag::Select { start, moved }
+        },
+    )
+}
 fn adjust_axis(lo: i32, size: u32, limit: u32, delta: i32, edge: i32, moving: bool) -> (i32, u32) {
     if moving {
         return ((lo + delta).clamp(0, (limit - size) as i32), size);
@@ -174,76 +169,138 @@ fn adjust_axis(lo: i32, size: u32, limit: u32, delta: i32, edge: i32, moving: bo
     (l, (h - l) as u32)
 }
 
-fn commit(a: &mut ActiveCapture, item: CaptureAnnotation) {
-    a.annotations.push(item);
-    a.redo_stack.clear();
+fn history(a: &mut ActiveCapture, redo: bool) {
+    if redo {
+        a.annotations.redo();
+    } else {
+        a.annotations.undo();
+    }
+    a.selected_annotation = None;
+}
+fn delete(a: &mut ActiveCapture) {
+    if let Some(id) = a.selected_annotation.take() {
+        a.annotations.delete_by_id(&id);
+    }
+}
+fn finish_text(a: &mut ActiveCapture) {
+    if let Some(t) = a.text_draft.take() {
+        a.selected_annotation = a.annotations.finish_text(t);
+    }
+}
+fn adjust(a: &mut ActiveCapture, r: CaptureRect, (dx, dy): Pixel, h: Pixel) {
+    let moving = h == (0, 0);
+    let (x, width) = adjust_axis(r.x, r.width, a.screen.width, dx, h.0, moving);
+    let (y, height) = adjust_axis(r.y, r.height, a.screen.height, dy, h.1, moving);
+    a.selection = Some(CaptureRect {
+        x,
+        y,
+        width,
+        height,
+    })
 }
 
-fn drag(a: &mut ActiveCapture, (x, y): Pixel, released: bool) {
-    match a.drag {
-        None => return,
-        Some(Drag::Select((sx, sy))) => {
-            if a.selection.is_some() || ((x - sx) as f32).hypot((y - sy) as f32) >= 4. {
-                a.selection = Some(CaptureRect {
-                    x: x.min(sx),
-                    y: y.min(sy),
-                    width: x.abs_diff(sx).max(1),
-                    height: y.abs_diff(sy).max(1),
-                });
-            } else if released {
-                a.selection = a.hover_candidates.get(a.candidate_index).map(|c| c.rect);
-            }
+fn drag(a: &mut ActiveCapture, (x, y): Pixel, s: f32, motion_shift: Option<bool>, released: bool) {
+    let Some(mut d) = a.drag.take() else { return };
+    let (start, moved) = match &mut d {
+        Drag::Select { start, moved }
+        | Drag::Move { start, moved, .. }
+        | Drag::Resize { start, moved, .. }
+        | Drag::Draw { start, moved }
+        | Drag::Object { start, moved, .. } => (*start, moved),
+    };
+    let (dx, dy) = (x - start.0, y - start.1);
+    *moved |= (dx as f32).hypot(dy as f32) * s > 4.;
+    let moved = *moved;
+    if moved {
+        a.last_click = None;
+        if motion_shift == Some(true) {
+            a.shift_color_toggle = false
         }
-        Some(Drag::Adjust {
-            start,
-            rect: r,
-            handle: h,
-        }) => {
-            let moving = h == (0, 0);
-            let (x, width) = adjust_axis(r.x, r.width, a.screen.width, x - start.0, h.0, moving);
-            let (y, height) = adjust_axis(r.y, r.height, a.screen.height, y - start.1, h.1, moving);
+    }
+    match &d {
+        Drag::Select { .. } if moved => {
             a.selection = Some(CaptureRect {
-                x,
-                y,
-                width,
-                height,
+                x: x.min(start.0),
+                y: y.min(start.1),
+                width: dx.unsigned_abs(),
+                height: dy.unsigned_abs(),
             });
+            if released && (dx == 0 || dy == 0) {
+                a.selection = None;
+                a.hover.reset()
+            }
         }
-        Some(Drag::Text((x, y))) => {
+        Drag::Select { .. } if released => {
+            // Keep the wheel-selected candidate through small click jitter.
+            if !a.hover.current().is_some_and(|c| contains(c.rect, (x, y))) {
+                a.hover
+                    .update_pointer(a.pointer.clone(), &a.targets, a.screen, (s, s));
+            }
+            a.selection = Some(
+                a.hover
+                    .current()
+                    .filter(|c| contains(c.rect, (x, y)))
+                    .map_or(
+                        CaptureRect {
+                            x: x.min(a.screen.width as i32 - 1),
+                            y: y.min(a.screen.height as i32 - 1),
+                            width: 1,
+                            height: 1,
+                        },
+                        |c| c.rect,
+                    ),
+            )
+        }
+        Drag::Move { rect, .. } => adjust(a, *rect, (dx, dy), (0, 0)),
+        Drag::Resize { rect, handle, .. } => adjust(a, *rect, (dx, dy), *handle),
+        Drag::Object { original, .. } if moved => {
+            let item = translate_annotation(original, dx as f64, dy as f64);
             if released {
-                a.text_draft = Some((CapturePoint { x, y }, String::new()));
+                a.annotations.snapshot();
+                a.annotations.replace_by_id(item);
+            } else {
+                a.draft_annotation = Some(item)
             }
         }
-        Some(Drag::Draw) => {
-            if let (Some(r), Some(item)) = (a.selection, &mut a.draft_annotation) {
-                let p = point((
-                    x.clamp(r.x, r.x + r.width as i32 - 1),
-                    y.clamp(r.y, r.y + r.height as i32 - 1),
-                ));
-                if !matches!(item.tool, AnnotationTool::Pen) {
-                    item.points.truncate(1)
+        Drag::Draw { .. } => {
+            if let Some(mut item) = a.draft_annotation.take() {
+                let pen = matches!(item.tool, AnnotationTool::Pen);
+                // A stationary release commits the preview even if Shift was released first.
+                if let Some(shift) = motion_shift {
+                    if !pen {
+                        item.points.truncate(1);
+                        item.points.push(annotations::constrained_end(
+                            item.tool.clone(),
+                            (start.0.into(), start.1.into()),
+                            (x.into(), y.into()),
+                            shift,
+                            (a.screen.width.into(), a.screen.height.into()),
+                        ));
+                    } else if item.points.len() == 1
+                        || item
+                            .points
+                            .last()
+                            .is_some_and(|p| p.x != x as f64 || p.y != y as f64)
+                    {
+                        item.points.push(point((x, y)));
+                    }
                 }
-                if item
-                    .points
-                    .last()
-                    .is_none_or(|last| last.x != p.x || last.y != p.y)
-                {
-                    item.points.push(p)
+                if !released {
+                    a.draft_annotation = Some(item)
+                } else if moved || pen {
+                    a.selected_annotation = Some(item.id.clone());
+                    a.annotations.push(item)
                 }
-            }
-            if released
-                && let Some(item) = a.draft_annotation.take()
-                && (item.points.len() > 1 || matches!(item.tool, AnnotationTool::Pen))
-            {
-                commit(a, item);
             }
         }
+        _ => {}
     }
     if released {
-        a.drag = None
+        a.draft_annotation = None
+    } else {
+        a.drag = Some(d)
     }
 }
-
 fn outline(p: &mut Painter, r: Rect, c: Color) {
     let (l, t, b, right) = (r.x, r.y, r.y + r.h, r.x + r.w);
     for (from, to) in [
@@ -252,22 +309,21 @@ fn outline(p: &mut Painter, r: Rect, c: Color) {
         ((right, b), (l, b)),
         ((l, b), (l, t)),
     ] {
-        p.line(from, to, 2., c);
+        p.line(from, to, 1., c);
     }
 }
 
 fn overlay(p: &mut Painter, a: &ActiveCapture, v: &View) {
-    let dark = Color::hex(0x081126).alpha(0.52);
-    let accent = Color::hex(0x32d9ff);
-    scene::paint_annotations(p, &a.base_image, &a.annotations, v.scale, (0., 0.));
-    scene::paint_annotations(
+    let dark = Color::hex(0x000000).alpha(0.4);
+    let accent = Color::hex(0x60a5fa);
+    a.annotations.paint_editor(
         p,
         &a.base_image,
-        a.draft_annotation.as_slice(),
         v.scale,
-        (0., 0.),
+        a.draft_annotation.as_ref(),
+        a.text_draft.as_ref(),
     );
-    let candidate = a.hover_candidates.get(a.candidate_index);
+    let candidate = a.hover.current().or_else(|| a.hover.candidates().first());
     let Some(area) = a.selection.or_else(|| candidate.map(|c| c.rect)) else {
         p.rect(Rect::new(0., 0., v.w, v.h), dark);
         return;
@@ -288,302 +344,784 @@ fn overlay(p: &mut Painter, a: &ActiveCapture, v: &View) {
     if a.selection.is_some() {
         for h in HANDLES {
             let (x, y) = handle_at(r, h);
-            p.rounded(Rect::new(x - 4., y - 4., 8., 8.), 2., accent);
-            p.rect(Rect::new(x - 2., y - 2., 4., 4.), Color::hex(0xffffff));
+            p.rect(Rect::new(x - 3.5, y - 3.5, 7., 7.), accent);
+            p.rect(Rect::new(x - 2.5, y - 2.5, 5., 5.), Color::hex(0xffffff));
+        }
+    }
+    if a.text_draft.is_none()
+        && let Some(id) = &a.selected_annotation
+        && let Some(b) = a
+            .annotations
+            .selected_bounds(id, a.draft_annotation.as_ref(), v.scale)
+    {
+        let c = Color::hex(0xf5c35a);
+        for y in [b.y, b.y + b.h] {
+            for i in (0..b.w.ceil() as usize).step_by(6) {
+                let x = b.x + i as f32;
+                p.line((x, y), ((x + 3.).min(b.x + b.w), y), 1., c)
+            }
+        }
+        for x in [b.x, b.x + b.w] {
+            for i in (0..b.h.ceil() as usize).step_by(6) {
+                let y = b.y + i as f32;
+                p.line((x, y), (x, (y + 3.).min(b.y + b.h)), 1., c)
+            }
         }
     }
     let mut label = format!("{} × {}", area.width, area.height);
     if a.selection.is_none()
-        && let Some(c) = candidate
+        && let Some(c) = candidate.filter(|c| !c.label.is_empty())
     {
-        label.push_str("  ");
-        label.extend(c.label.chars().take(26));
-    }
-    let width = p.measure(Font::ui(13.), &label) + 16.;
-    let x = r.x.min((v.w - width).max(0.));
-    let y = if r.y >= 32. { r.y - 30. } else { r.y + 6. };
-    p.rounded(Rect::new(x, y, width, 24.), 5., Color::hex(0x122239));
-    p.text(Font::ui(13.), (x + 8., y + 4.), label, Color::hex(0xffffff));
-}
-
-fn magnifier(p: &mut Painter, a: &ActiveCapture, v: &View, pos: (f32, f32), value: &str) {
-    let (px, py) = v.pixel(a, pos);
-    let place = |at: f32, size: f32, limit: f32| {
-        if at + size + 18. <= limit {
-            at + 18.
-        } else {
-            (at - size - 18.).max(0.)
-        }
-    };
-    let (x, y) = (place(pos.0, 148., v.w), place(pos.1, 192., v.h));
-    let white = Color::hex(0xffffff);
-    p.rounded(Rect::new(x, y, 148., 192.), 9., Color::hex(0x122239));
-    for i in -5..=5 {
-        for j in -5..=5 {
-            if let Some(pixel) = a
-                .base_image
-                .get_pixel_checked((px + i) as u32, (py + j) as u32)
-            {
-                p.rect(
-                    Rect::new(
-                        x + 68. + 12. * i as f32,
-                        y + 68. + 12. * j as f32,
-                        11.5,
-                        11.5,
-                    ),
-                    scene::to_cpui_color(pixel.0),
-                );
+        label.push_str(" · ");
+        label.push_str(&c.label);
+        if p.measure(Font::ui(12.), &label) > 346. {
+            let mut fit = String::new();
+            for ch in label.chars() {
+                fit.push(ch);
+                if p.measure(Font::ui(12.), &fit) + p.measure(Font::ui(12.), "…") > 346. {
+                    fit.pop();
+                    break;
+                }
             }
+            fit.push('…');
+            label = fit;
         }
     }
-    outline(
-        p,
-        Rect::new(x + 67., y + 67., 14., 14.),
-        Color::hex(0x111111),
-    );
-    outline(p, Rect::new(x + 68., y + 68., 12., 12.), white);
-    for d in [-1., 1.] {
-        p.line(
-            (x + 74. + 8. * d, y + 74.),
-            (x + 74. + 20. * d, y + 74.),
-            2.,
-            white,
-        );
-        p.line(
-            (x + 74., y + 74. + 8. * d),
-            (x + 74., y + 74. + 20. * d),
-            2.,
-            white,
-        );
-    }
-    p.text(
-        Font::ui(13.),
-        (x + 9., y + 145.),
-        format!("({px}, {py})"),
-        white,
-    );
+    let width = p.measure(Font::ui(12.), &label) + 14.;
+    let x = r.x.clamp(4., (v.w - 190.).max(4.));
+    let y = (r.y - 28.).max(4.);
     p.rounded(
-        Rect::new(x + 10., y + 168., 14., 14.),
-        3.,
-        scene::to_cpui_color(a.base_image.get_pixel(px as u32, py as u32).0),
+        Rect::new(x, y, width, 24.),
+        4.,
+        Color::hex(0x171b25).alpha(0.93),
     );
-    p.text(Font::ui(13.), (x + 31., y + 166.), value, white);
+    p.text(Font::ui(12.), (x + 7., y + 4.), label, Color::hex(0xf4f6fa));
 }
 
-fn history(a: &mut ActiveCapture, redo: bool) {
-    let (from, to) = if redo {
-        (&mut a.redo_stack, &mut a.annotations)
-    } else {
-        (&mut a.annotations, &mut a.redo_stack)
-    };
-    if let Some(item) = from.pop() {
-        to.push(item)
+fn lens_active(a: &ActiveCapture) -> bool {
+    !a.saving
+        && a.text_draft.is_none()
+        && (a.selection.is_none()
+            || matches!(a.drag, Some(Drag::Select { .. } | Drag::Resize { .. })))
+}
+fn sample_point(a: &ActiveCapture) -> CapturePoint {
+    CapturePoint {
+        x: a.pointer.x.clamp(0, a.screen.width as i32 - 1),
+        y: a.pointer.y.clamp(0, a.screen.height as i32 - 1),
     }
 }
-
-fn dock(v: &View, selection: CaptureRect) -> Rect {
-    let r = v.rect(selection);
-    let w = v.w.min(410.);
-    let rows = if w < 400. { 4. } else { 3. };
-    let h = 6. + rows * (v.button_height + 6.);
-    let x = (r.x + r.w - w).clamp(0., v.w - w);
-    let y = if r.y + r.h + 8. + h <= v.h {
-        r.y + r.h + 8.
-    } else if r.y >= h + 8. {
-        r.y - h - 8.
-    } else {
-        (v.h - h - 8.).max(0.)
+fn magnifier(ui: &mut Ui, a: &mut ActiveCapture, v: &View) {
+    let CapturePoint { x: px, y: py } = sample_point(a);
+    let place = |at: i32, size: f32, gap: f32, limit: f32| {
+        let pos = at as f32 * v.scale;
+        (if pos < limit / 2. {
+            pos + gap
+        } else {
+            pos - gap - size
+        })
+        .clamp(8., (limit - size - 8.).max(8.))
     };
-    Rect::new(x, y, w, h)
-}
-
-fn toolbar(ui: &mut Ui, a: &mut ActiveCapture, r: Rect, selection: CaptureRect) -> Option<Output> {
-    use CaptureTool::*;
-    let mut out = None;
-    let narrow = r.w < 400.;
-    ui.column()
-        .offset(r.x, r.y)
-        .size(r.w, r.h)
-        .p(6)
-        .gap(6)
-        .rounded(10)
-        .bg_surface()
-        .children(|ui| {
-            let gap = ((r.w - 12. - 9. * ui.theme().control_height_sm) / 8.).max(3.);
-            ui.row().gap(gap).children(|ui| {
-                for (tool, icon, name) in [
-                    (Select, IconName::Move, "选择"),
-                    (Rectangle, IconName::WindowMaximize, "矩形"),
-                    (Ellipse, IconName::Circle, "椭圆"),
-                    (Arrow, IconName::ArrowUpRight, "箭头"),
-                    (Pen, IconName::Brush, "画笔"),
-                    (Text, IconName::Type, "文字"),
-                    (Mosaic, IconName::Modules, "马赛克"),
-                ] {
-                    let button = ui
-                        .button(name)
-                        .icon(icon)
-                        .icon_only()
-                        .small()
-                        .w(((r.w - 36.) / 9.).min(40.))
-                        .tooltip(name);
-                    if (if a.tool == tool {
-                        button.primary()
-                    } else {
-                        button.ghost()
-                    })
-                    .clicked()
-                    {
-                        a.tool = tool;
-                    }
-                }
-                for (redo, icon, label, disabled) in [
-                    (false, IconName::Undo, "撤销", a.annotations.is_empty()),
-                    (true, IconName::Redo, "重做", a.redo_stack.is_empty()),
-                ] {
-                    if ui
-                        .button(label)
-                        .small()
-                        .icon(icon)
-                        .icon_only()
-                        .ghost()
-                        .w(((r.w - 36.) / 9.).min(40.))
-                        .tooltip(label)
-                        .disabled(disabled)
-                        .clicked()
-                    {
-                        history(a, redo)
-                    }
-                }
-            });
-            ui.row().gap(3).children(|ui| {
-                let size = ((r.w - 45.) / 12.).min(30.);
-                for hex in [
-                    "#ff4545", "#ff9f0a", "#ffd60a", "#30d158", "#0a84ff", "#bf5af2", "#ffffff",
-                    "#111111",
-                ] {
-                    let fill = scene::to_cpui_color(scene::parse_hex_color(hex));
-                    let selected = a.color.eq_ignore_ascii_case(hex);
-                    ui.row()
-                        .w(size)
-                        .rounded(6)
-                        .bordered()
-                        .bg(fill)
-                        .children(|ui| {
-                            if ui
-                                .button(if selected { "✓" } else { "" })
-                                .small()
-                                .ghost()
-                                .w(size)
-                                .tooltip(hex)
-                                .clicked()
-                            {
-                                a.color = hex.into()
-                            }
-                        });
-                }
-                for width in [2, 4, 6, 8] {
-                    let button = ui
-                        .button(width)
-                        .small()
-                        .w(size)
-                        .tooltip(format!("线宽 {width} px"));
-                    if (if a.line_width == width {
-                        button.primary()
-                    } else {
-                        button.ghost()
-                    })
-                    .clicked()
-                    {
-                        a.line_width = width;
-                    }
-                }
-            });
-            let clean = a.annotations.is_empty();
-            let modes = |ui: &mut Ui, a: &mut ActiveCapture| {
-                if ui.button("滚动截图").small().disabled(!clean).clicked() {
-                    a.mode = CaptureMode::Scrolling
-                }
-                if ui
-                    .button("区域录屏")
-                    .small()
-                    .disabled(!clean || selection.width < 32 || selection.height < 32)
-                    .clicked()
-                {
-                    a.mode = CaptureMode::Recording
-                }
-            };
-            if narrow {
-                ui.row().gap(3).children(|ui| modes(ui, a));
+    let (x, y) = (
+        place(a.pointer.x, 130., 24., v.w),
+        place(a.pointer.y, 226., 28., v.h),
+    );
+    if a.magnifier_cache
+        .as_ref()
+        .is_none_or(|(at, _)| *at != (px, py))
+    {
+        let img = image::RgbaImage::from_fn(130, 130, |i, j| {
+            if j < 9
+                && (i < 9 || i >= 121)
+                && (i as f32 + 0.5 - 9.)
+                    .abs()
+                    .min((i as f32 + 0.5 - 121.).abs())
+                    .hypot(8.5 - j as f32)
+                    > 9.
+            {
+                return image::Rgba([0; 4]);
             }
-            ui.row().gap(3).children(|ui| {
-                if !narrow {
-                    modes(ui, a)
-                }
-                if ui.button("贴图").small().clicked() {
-                    out = Some(Output::Pin)
-                }
-                if ui.button("问 AI").small().clicked() {
-                    out = Some(Output::Ask)
-                }
-                if ui.button("保存").small().clicked() {
-                    a.saving = true;
-                    ui.show_file_dialog(
-                        SAVE,
-                        FileDialog::save_file()
-                            .title("保存截图")
-                            .file_name("Popper-capture.png")
-                            .filter("PNG 图片", &["png"]),
-                    );
-                }
-                if ui.button("复制").small().primary().clicked() {
-                    out = Some(Output::Copy)
-                }
-                if ui.button("取消").small().clicked() {
-                    ui.request_close()
-                }
-            });
+            let sample = |p: i32, n: u32| (p + (n as i32 - 64).div_euclid(3)) as u32;
+            a.base_image
+                .get_pixel_checked(sample(px, i), sample(py, j))
+                .copied()
+                .unwrap_or(image::Rgba([37, 41, 47, 255]))
         });
-    out
-}
-
-fn editor(ui: &mut Ui, a: &mut ActiveCapture, v: &View) {
-    let Some((anchor, text)) = &mut a.text_draft else {
-        return;
-    };
-    let w = v.w.min(290.);
-    let x = (anchor.x as f32 * v.scale).min(v.w - w);
-    let y = (anchor.y as f32 * v.scale).min((v.h - 46.).max(0.));
-    let mut submit = ui.input().preedit.is_empty() && ui.take_key(Key::Enter);
+        a.magnifier_cache = scene::rgba_to_bitmap(&img).ok().map(|b| ((px, py), b))
+    }
     ui.row()
         .offset(x, y)
-        .size(w, 46.)
-        .p(6)
-        .gap(4)
-        .rounded(8)
-        .bg_surface()
-        .children(|ui| {
-            let response = ui
-                .text_input(text)
-                .autofocus()
-                .placeholder("输入文字")
-                .w_fill()
-                .response();
-            ui.focus(&response);
-
-            submit |= ui.button("确定").primary().clicked();
-        });
-    if submit
-        && let Some((p, text)) = a.text_draft.take()
-        && !text.trim().is_empty()
-    {
-        commit(
-            a,
-            annotation(a, AnnotationTool::Text, (p.x, p.y), Some(text)),
+        .size(130., 226.)
+        .rounded(9)
+        .bg(Color::hex(0x25292f))
+        .shadow(8, 2, Color::hex(0).alpha(0.2))
+        .children(|_| {});
+    if let Some((_, bitmap)) = &a.magnifier_cache {
+        ui.image(bitmap).offset(x, y).size(130., 130.);
+    }
+    let value = color::sample(&a.base_image, CapturePoint { x: px, y: py }, a.color_format)
+        .unwrap_or_default();
+    ui.canvas(v.w, v.h).pointer_events_none().paint(|p| {
+        let green = Color::hex(0x14c36e);
+        p.line((x + 65.5, y), (x + 65.5, y + 130.), 1., green);
+        p.line((x, y + 65.5), (x + 130., y + 65.5), 1., green);
+        p.rounded(
+            Rect::new(x, y + 130., 130., 96.),
+            cpui::Corners {
+                bottom_left: 9.,
+                bottom_right: 9.,
+                ..cpui::Corners::all(0.)
+            },
+            Color::hex(0xfafafa),
         );
+        p.rect(Rect::new(x, y + 130., 130., 1.), Color::hex(0xc5c5c5));
+        for (i, (label, val)) in [
+            ("坐标", format!("{}, {}", a.screen.x + px, a.screen.y + py)),
+            ("色值", value),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let font = Font::ui(12.);
+            let c = Color::hex(0x171717);
+            let top = y + 138. + 19. * i as f32;
+            p.text(font, (x + 9., top), label, c);
+            p.text(font, (x + 121. - p.measure(font, &val), top), val, c)
+        }
+        for (i, label) in ["按 Ctrl + C 复制色值", "按 Shift 切换 RGB/HEX"]
+            .into_iter()
+            .enumerate()
+        {
+            let font = Font::ui(11.);
+            p.text(
+                font,
+                (
+                    x + 65. - p.measure(font, label) / 2.,
+                    y + 178. + 21. * i as f32,
+                ),
+                label,
+                Color::hex(0x999aa3),
+            )
+        }
+    });
+}
+// CaptureMouseIcon uses a 26-unit viewBox centred in a 24px viewport.
+fn mouse_icon(p: &mut Painter, left: f32, top: f32, scroll: i32, c: Color) {
+    use cpui::{FillRule, LineCap, LineJoin, Path, StrokeStyle};
+    let scale = if scroll == 0 { 22. / 24. } else { 24. / 26. };
+    let x = |u: f32| {
+        left + if scroll == 0 {
+            11. + (u - 12.) * scale
+        } else {
+            15. + (u - 16.) * scale
+        }
+    };
+    let y = |u: f32| top + 12. + (u - 13.) * scale;
+    let stroke = StrokeStyle::new(1.4 * scale)
+        .cap(LineCap::Round)
+        .join(LineJoin::Round);
+    let mut body = Path::new();
+    body.rounded_rect(
+        Rect::new(x(4.), y(1.), 16. * scale, 24. * scale),
+        8. * scale,
+    );
+    if scroll == 0 {
+        let mut fill = Path::new();
+        fill.move_to(x(12.), y(2.))
+            .arc(
+                (x(12.), y(9.)),
+                7. * scale,
+                -std::f32::consts::FRAC_PI_2,
+                0.,
+            )
+            .line_to(x(19.), y(11.))
+            .line_to(x(12.), y(11.))
+            .close();
+        p.fill_path(&fill, FillRule::NonZero, c);
+        body.move_to(x(4.), y(11.))
+            .line_to(x(20.), y(11.))
+            .move_to(x(12.), y(1.))
+            .line_to(x(12.), y(11.));
+    } else {
+        let mut wheel = Path::new();
+        wheel.move_to(x(12.), y(5.)).line_to(x(12.), y(10.));
+        p.stroke_path(&wheel, StrokeStyle::new(2.5 * scale).cap(LineCap::Round), c);
+        let (base, tip) = if scroll < 0 { (10., 7.) } else { (16., 19.) };
+        let mut arrow = Path::new();
+        arrow
+            .move_to(x(24.), y(base))
+            .line_to(x(27.), y(tip))
+            .line_to(x(30.), y(base))
+            .move_to(x(27.), y(7.))
+            .line_to(x(27.), y(19.));
+        p.stroke_path(&arrow, stroke, c);
+    }
+    p.stroke_path(&body, stroke, c.alpha(0.7));
+}
+fn help(p: &mut Painter, a: &ActiveCapture, v: &View) {
+    let mut rows = vec![];
+    if a.selection.is_none() {
+        rows.extend([
+            ("↑ ← ↓ →", "鼠标移动 1 像素"),
+            ("W A S D", "鼠标移动 1 像素"),
+            ("wheel", "切换控件层级"),
+            ("Esc", "退出截图"),
+        ])
+    } else {
+        rows.extend([
+            ("Ctrl + 方向键", "向对应方向扩大选区 1 像素"),
+            ("Shift + 方向键", "从对应方向缩小选区 1 像素"),
+        ]);
+        if a.tool == CaptureTool::Select {
+            if a.annotations.items.iter().any(|i| i.text.is_some()) {
+                rows.push(("双击文字", "再次编辑标注文字"))
+            }
+        } else {
+            rows.push(("滚轮", "调整标注线宽"));
+            if !matches!(a.tool, CaptureTool::Text | CaptureTool::Pen) {
+                rows.push((
+                    "Shift + 拖动",
+                    if a.tool == CaptureTool::Arrow {
+                        "按 45° 间隔约束箭头方向"
+                    } else {
+                        "绘制时保持宽高相等"
+                    },
+                ))
+            }
+        }
+        if a.tool != CaptureTool::Select || a.selected_annotation.is_some() {
+            rows.push(("右键", "结束标注，返回选区模式"))
+        }
+    }
+    let h = 20. + 32. * rows.len() as f32;
+    let (key_right, width) = if a.selection.is_some() {
+        (162., 364.)
+    } else {
+        (144., 268.)
+    };
+    let r = Rect::new(24., v.h - h - 24., width, h);
+    if r.contains(a.pointer.x as f32 * v.scale, a.pointer.y as f32 * v.scale)
+        || a.selection.is_some_and(|rect| {
+            let b = v.rect(rect);
+            b.x <= r.x + r.w + 16. && b.y + b.h >= r.y - 16. && b.y <= v.h - 8. && b.x + b.w >= 8.
+        })
+    {
+        return;
+    }
+    p.rounded(r, 6., Color::hex(0x181818).alpha(0.85));
+    let mut border = cpui::Path::new();
+    border.rounded_rect(Rect::new(r.x + 0.5, r.y + 0.5, r.w - 1., r.h - 1.), 5.5);
+    p.stroke_path(
+        &border,
+        cpui::StrokeStyle::new(1.),
+        Color::hex(0xffffff).alpha(0.13),
+    );
+    let c = Color::hex(0xf5f5f5);
+    let font = Font::ui(13.);
+    for (i, (key, label)) in rows.into_iter().enumerate() {
+        let y = r.y + 15. + 32. * i as f32;
+        p.text(font, (key_right + 14., y + 2.), label, c);
+        let mut x = key_right;
+        let key = match key {
+            "wheel" | "Esc" => {
+                let wheel = key == "wheel";
+                x -= if wheel { 30. } else { 22. };
+                mouse_icon(p, x, y - 1., if wheel { 1 } else { 0 }, c);
+                x -= p.measure(font, "／") + 3.;
+                p.text(font, (x, y + 2.), "／", c);
+                x -= 3.;
+                if wheel {
+                    mouse_icon(p, x - 30., y - 1., -1, c);
+                    continue;
+                }
+                "Esc"
+            }
+            _ => key,
+        };
+        for part in key.split(' ').rev() {
+            let width = p.measure(font, part);
+            let w = if part == "+" {
+                width
+            } else {
+                (width + 8.).max(21.)
+            };
+            x -= w;
+            if part != "+" {
+                let mut path = cpui::Path::new();
+                path.rounded_rect(Rect::new(x + 0.5, y + 0.5, w - 1., 20.), 1.);
+                p.stroke_path(&path, cpui::StrokeStyle::new(1.), c.alpha(0.65))
+            }
+            p.text(font, (x + (w - width) / 2., y + 2.), part, c);
+            x -= 3.
+        }
     }
 }
-
+fn save(ui: &mut Ui) {
+    ui.show_file_dialog(
+        SAVE,
+        FileDialog::save_file()
+            .title("保存截图")
+            .file_name("Popper-capture.png")
+            .filter("PNG 图片", &["png"]),
+    );
+}
+fn dock(v: &View, selection: CaptureRect, selected: bool) -> Rect {
+    let r = v.rect(selection);
+    // 16 icons, optional delete, four compact controls and one divider.
+    let icons = if selected { 17. } else { 16. };
+    let w = 8. + icons * 29. + 4. * 27. + 5.;
+    Rect::new(
+        r.x.clamp(12., (v.w - w - 12.).max(12.))
+            .min((v.w - w).max(0.)),
+        if r.y + r.h + 66. < v.h {
+            r.y + r.h + 12.
+        } else {
+            (r.y - 62.).max(12.)
+        },
+        w,
+        37.,
+    )
+}
+fn palette(r: Rect) -> Rect {
+    let w = 332.;
+    Rect::new(
+        r.x + (r.w - w) / 2.,
+        if r.y >= 37. {
+            r.y - 37.
+        } else {
+            r.y + r.h + 4.
+        },
+        w,
+        35.,
+    )
+}
+fn over_toolbar(a: &ActiveCapture, v: &View, (x, y): (f32, f32)) -> bool {
+    a.selection.is_some_and(|r| {
+        let bar = dock(v, r, a.selected_annotation.is_some());
+        bar.contains(x, y) || a.color_picker_open && palette(bar).contains(x, y)
+    })
+}
+fn toolbar(ui: &mut Ui, a: &mut ActiveCapture, v: &View, selection: CaptureRect) -> Option<Output> {
+    use IconName as I;
+    let selected = a.selected_annotation.is_some();
+    let r = dock(v, selection, selected);
+    let mut out = None;
+    let mut cancel = false;
+    let mut saving = false;
+    ui.with_theme(capture_bar::theme(), |ui| {
+        ui.row()
+            .offset(r.x, r.y)
+            .size(r.w, r.h)
+            .rounded(6)
+            .shadow(10, 2, Color::hex(0).alpha(0.2))
+            .children(|_| {});
+        capture_bar::surface(ui, r, |ui| {
+            for (tool, icon, name) in capture_bar::ANNOTATION_TOOLS {
+                if tool_button(ui, Some(icon), name, a.tool == tool, false, None, None) {
+                    a.tool = tool;
+                    a.selected_annotation = None
+                }
+            }
+            let toggle = tool_button(
+                ui,
+                None,
+                "标注颜色",
+                a.color_picker_open,
+                false,
+                Some(scene::to_cpui_color(scene::parse_hex_color(&a.color))),
+                None,
+            );
+            capture_bar::line_width(
+                ui,
+                &mut a.line_width,
+                a.drag.is_some(),
+                Rect::new(r.x + 234., r.y + 5., 79., 25.),
+            );
+            if toggle {
+                a.color_picker_open = !a.color_picker_open;
+            }
+            let mut action = |icon, name, disabled| {
+                tool_button(ui, Some(icon), name, false, disabled, None, None)
+            };
+            if action(I::Undo, "撤销 Ctrl+Z", !a.annotations.can_undo()) {
+                history(a, false)
+            }
+            if action(I::Redo, "重做 Ctrl+Y", !a.annotations.can_redo()) {
+                history(a, true)
+            }
+            if selected && action(I::Trash, "删除标注", false) {
+                delete(a)
+            }
+            capture_bar::divider(ui);
+            let mut action = |icon, name, disabled| {
+                tool_button(ui, Some(icon), name, false, disabled, None, None)
+            };
+            let dirty = !a.annotations.is_empty();
+            if action(
+                I::ChevronUpDown,
+                if dirty {
+                    "已有标注，无法开始滚动截图"
+                } else {
+                    "滚动截图"
+                },
+                dirty || selection.width < 32 || selection.height < 96,
+            ) {
+                a.mode = CaptureMode::Scrolling
+            }
+            if action(
+                I::Video,
+                if dirty {
+                    "已有标注，无法开始区域录屏"
+                } else {
+                    "区域录屏"
+                },
+                dirty || selection.width < 32 || selection.height < 32,
+            ) {
+                a.mode = CaptureMode::Recording
+            }
+            saving = action(I::Download, "保存 Ctrl+S", false);
+            if action(I::Pin, "贴到屏幕 Ctrl+T", false) {
+                out = Some(Output::Pin)
+            }
+            if action(I::MessageSquare, "问 AI", false) {
+                out = Some(Output::Ask)
+            }
+            if action(I::Copy, "复制 Enter / Ctrl+C", false) {
+                out = Some(Output::Copy)
+            }
+            cancel = action(I::Close, "取消 Esc", false);
+        });
+        if a.color_picker_open {
+            capture_bar::surface(ui, palette(r), |ui| {
+                if capture_bar::palette_contents(ui, &mut a.color, &mut a.color_hex_draft) {
+                    a.color_picker_open = false;
+                }
+            });
+        }
+    });
+    if cancel {
+        ui.request_close()
+    }
+    if saving {
+        a.saving = true
+    }
+    out
+}
+fn editor(ui: &mut Ui, a: &mut ActiveCapture, v: &View, already_open: bool) {
+    let Some(t) = &mut a.text_draft else { return };
+    let w = (v.w * 0.9).min(310.);
+    let h = 152.;
+    let x = (t.point.x as f32 * v.scale).clamp(8., (v.w - w - 8.).max(8.));
+    let y = (t.point.y as f32 * v.scale).clamp(8., (v.h - h - 8.).max(8.));
+    if capture_bar::text_editor(ui, t, Rect::new(x, y, w, h), already_open) {
+        finish_text(a)
+    }
+}
+fn step(a: &mut ActiveCapture, dx: i32, dy: i32) {
+    #[cfg(windows)]
+    if !a.demo {
+        match popper_core::capture::platform::move_pointer(a.screen, dx, dy) {
+            Ok(p) => a.pointer = p,
+            Err(e) => a.error = Some(e),
+        }
+        return;
+    }
+    a.pointer.x = (a.pointer.x + dx).clamp(0, a.screen.width as i32 - 1);
+    a.pointer.y = (a.pointer.y + dy).clamp(0, a.screen.height as i32 - 1);
+}
+fn cursor(a: &ActiveCapture, v: &View, pos: (f32, f32)) -> cpui::CursorIcon {
+    use cpui::CursorIcon::*;
+    let h = match &a.drag {
+        Some(Drag::Resize { handle, .. }) => Some(*handle),
+        Some(Drag::Move { .. } | Drag::Object { .. }) => return Move,
+        Some(_) => return Crosshair,
+        None => a.selection.and_then(|r| edge(v.rect(r), pos)),
+    };
+    match h {
+        Some((0, _)) => ResizeVertical,
+        Some((_, 0)) => ResizeHorizontal,
+        Some((x, y)) if x == y => ResizeNwse,
+        Some(_) => ResizeNesw,
+        None if a.selection.is_none() => Crosshair,
+        None if !contains(a.selection.unwrap(), (a.pointer.x, a.pointer.y)) => Default,
+        None => match a.tool {
+            CaptureTool::Select => Move,
+            CaptureTool::Text => Text,
+            _ => Crosshair,
+        },
+    }
+}
+fn interact(ui: &mut Ui, a: &mut ActiveCapture, v: &View) -> Option<Output> {
+    use cpui::{
+        KeyCode::{Char, Named},
+        Mods, Shortcut,
+    };
+    const PENDING: &str = "capture-pending-right-close";
+    if ui.local(PENDING, || false) {
+        if capture::surface::secondary_button_down() {
+            ui.request_repaint_after(Duration::from_millis(8));
+        } else {
+            ui.local_mut(PENDING, || false, |pending| *pending = false);
+            ui.request_close();
+        }
+        return None;
+    }
+    if ui.take_key(Key::Escape)
+        || ui
+            .input()
+            .shortcuts
+            .iter()
+            .any(|k| k.key == Named(Key::Escape))
+    {
+        if a.text_draft.is_some() {
+            a.text_draft = None;
+            a.shift_color_toggle = false;
+            return None;
+        }
+        if a.color_picker_open {
+            a.color_picker_open = false;
+        } else {
+            ui.request_close();
+        }
+        return None;
+    }
+    if a.saving {
+        return None;
+    }
+    let error_rect = ui.local("capture-error", || None::<Rect>);
+    let i = ui.input();
+    let pos = i.pointer;
+    let shift = i.shift;
+    let changed = pos != a.last_pointer;
+    a.last_pointer = pos;
+    if changed && let Some(pos) = pos {
+        let (x, y) = v.pixel(a, pos);
+        a.pointer = CapturePoint { x, y }
+    }
+    if i.secondary && a.color_picker_open {
+        a.color_picker_open = false;
+        return None;
+    }
+    if i.cancel || i.secondary {
+        a.shift_color_toggle = false;
+        a.drag = None;
+        a.draft_annotation = None;
+        a.last_click = None;
+        a.color_picker_open = false;
+        if i.secondary {
+            if a.text_draft.is_some()
+                || a.selected_annotation.is_some()
+                || a.tool != CaptureTool::Select
+            {
+                finish_text(a);
+                a.selected_annotation = None;
+                a.tool = CaptureTool::Select;
+            } else if capture::surface::secondary_button_down() {
+                ui.local_mut(PENDING, || false, |pending| *pending = true);
+                ui.request_repaint_after(Duration::from_millis(8));
+            } else {
+                ui.request_close()
+            }
+        }
+        return None;
+    }
+    if a.text_draft.is_some() {
+        a.shift_down = shift;
+        a.shift_color_toggle = false;
+        return None;
+    }
+    // CPUI exposes Alt on shortcuts only, not on standalone modifier changes.
+    #[cfg(windows)]
+    let alt = {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_MENU};
+        unsafe { GetAsyncKeyState(VK_MENU.0.into()) < 0 }
+    };
+    #[cfg(not(windows))]
+    let alt = i.shortcuts.iter().any(|key| key.mods.alt);
+    if shift && !a.shift_down {
+        a.shift_color_toggle = lens_active(a) && !i.command && !alt
+    }
+    if !i.keys.is_empty()
+        || !i.shortcuts.is_empty()
+        || !i.text.is_empty()
+        || i.pressed
+        || i.scroll != 0.
+        || i.command
+        || alt
+        || changed && a.drag.is_some()
+    {
+        a.shift_color_toggle = false
+    }
+    if !shift && a.shift_down && a.shift_color_toggle && lens_active(a) {
+        a.color_format = match a.color_format {
+            CaptureColorFormat::Hex => CaptureColorFormat::Rgb,
+            CaptureColorFormat::Rgb => CaptureColorFormat::Hex,
+        };
+        a.shift_color_toggle = false
+    }
+    a.shift_down = shift;
+    let mut out = None;
+    let mut copy = false;
+    let mut enter = false;
+    let mut pin = false;
+    let mut saving = false;
+    // cpui reports the same physical event as a shortcut and an editing key.
+    let mut fallback = Vec::new();
+    if a.color_picker_open && (!i.keys.is_empty() || !i.shortcuts.is_empty() || !i.text.is_empty())
+    {
+        return None;
+    }
+    if i.shortcuts.is_empty() {
+        let mods = Mods {
+            ctrl: i.command && !cfg!(target_os = "macos"),
+            cmd: i.command && cfg!(target_os = "macos"),
+            shift,
+            ..Default::default()
+        };
+        fallback.extend(i.keys.iter().map(|&key| Shortcut {
+            key: Named(key),
+            mods,
+        }));
+        if i.preedit.is_empty() && !i.command && !shift {
+            fallback.extend(i.text.chars().map(|ch| Shortcut {
+                key: Char(ch.to_ascii_lowercase()),
+                mods,
+            }));
+        }
+    }
+    let events = if i.shortcuts.is_empty() {
+        &fallback
+    } else {
+        &i.shortcuts
+    };
+    let mut stepped = false;
+    for &Shortcut { key, mods } in events {
+        if mods.alt || mods.cmd {
+            continue;
+        }
+        let ctrl = mods.ctrl || matches!(key, Named(Key::WordLeft | Key::WordRight));
+        let plain = !ctrl && !mods.shift;
+        let dir = match key {
+            Named(Key::Left | Key::WordLeft) => (-1, 0),
+            Named(Key::Right | Key::WordRight) => (1, 0),
+            Named(Key::Up) => (0, -1),
+            Named(Key::Down) => (0, 1),
+            Char('w' | 'a' | 's' | 'd') if plain && i.preedit.is_empty() => match key {
+                Char('w') => (0, -1),
+                Char('s') => (0, 1),
+                Char('a') => (-1, 0),
+                _ => (1, 0),
+            },
+            _ => {
+                match key {
+                    Named(Key::Enter) if plain => enter = true,
+                    Char('c') if ctrl && !mods.shift => copy = true,
+                    Named(Key::Copy) if !mods.shift => copy = true,
+                    Char('t') if ctrl && !mods.shift => pin = true,
+                    Char('s') if ctrl && !mods.shift => saving = true,
+                    _ if a.drag.is_some() => {}
+                    Char('z') if ctrl => history(a, mods.shift),
+                    Char('y') if ctrl && !mods.shift => history(a, true),
+                    Named(Key::Undo) => history(a, mods.shift),
+                    Named(Key::Redo) => history(a, true),
+                    Named(Key::Backspace | Key::Delete) if plain => delete(a),
+                    _ => {}
+                }
+                continue;
+            }
+        };
+        let (dx, dy) = dir;
+        if plain {
+            stepped = true;
+            step(a, dx, dy);
+            drag(a, (a.pointer.x, a.pointer.y), v.scale, Some(false), false)
+        } else if let Some(r) = a.selection {
+            let sign = if mods.shift { -1 } else { 1 };
+            adjust(a, r, (dx * sign, dy * sign), dir)
+        }
+    }
+    let sample_color = copy && lens_active(a);
+    let pixel = (a.pointer.x, a.pointer.y);
+    let logical = (pixel.0 as f32 * v.scale, pixel.1 as f32 * v.scale);
+    let pos = if a.demo {
+        logical
+    } else {
+        pos.unwrap_or(logical)
+    };
+    let over = a.drag.is_none()
+        && (over_toolbar(a, v, pos)
+            || a.error.is_some() && error_rect.is_some_and(|r| r.contains(pos.0, pos.1)));
+    if !over {
+        if a.drag.is_none() && a.selection.is_none() {
+            a.hover
+                .update_pointer(a.pointer.clone(), &a.targets, a.screen, (v.scale, v.scale));
+            if i.scroll != 0. {
+                a.hover.cycle(if i.scroll < 0. { 1 } else { -1 })
+            }
+        } else if i.scroll != 0. && a.selection.is_some() && a.tool != CaptureTool::Select {
+            a.line_width =
+                (a.line_width as i32 + if i.scroll < 0. { 1 } else { -1 }).clamp(1, 32) as u8
+        }
+        if i.pressed
+            && pos.0 >= 0.
+            && pos.1 >= 0.
+            && pos.0 < a.screen.width as f32 * v.scale
+            && pos.1 < a.screen.height as f32 * v.scale
+        {
+            a.error = None;
+            a.color_picker_open = false;
+            let double = a.selection.is_some()
+                && a.last_click.take().is_some_and(|(t, p)| {
+                    t.elapsed() <= Duration::from_millis(400)
+                        && (p.0 - pos.0).hypot(p.1 - pos.1) <= 6.
+                });
+            if double {
+                if let Some(item) =
+                    hit(a, v.scale, pixel).filter(|item| matches!(item.tool, AnnotationTool::Text))
+                {
+                    a.text_draft = Some(TextDraft::edit(item));
+                } else {
+                    out = Some(Output::Copy)
+                }
+            } else {
+                a.last_click = Some((Instant::now(), pos));
+                begin(a, v, logical, pixel)
+            }
+        }
+        let motion = (changed && !stepped) || i.pressed;
+        if motion || i.released {
+            drag(a, pixel, v.scale, motion.then_some(shift), i.released);
+        }
+    } else if i.pressed {
+        a.last_click = None
+    }
+    ui.set_cursor(if over {
+        cpui::CursorIcon::Default
+    } else {
+        cursor(a, v, logical)
+    });
+    if sample_color {
+        match color::sample(&a.base_image, sample_point(a), a.color_format)
+            .and_then(|value| platform::copy_to_clipboard(Some(ui), &value))
+        {
+            Ok(()) => ui.request_close(),
+            Err(e) => a.error = Some(e),
+        }
+    } else if a.selection.is_some()
+        && a.text_draft.is_none()
+        && !matches!(a.drag, Some(Drag::Draw { .. } | Drag::Object { .. }))
+    {
+        if enter || copy {
+            out = Some(Output::Copy)
+        }
+        if pin {
+            out = Some(Output::Pin)
+        }
+        if saving {
+            a.saving = true
+        }
+    }
+    out
+}
 fn save_result(ui: &mut Ui, app: &mut PopperApp) {
     let Some(result) = ui.file_dialog_outcome(SAVE) else {
         return;
@@ -615,164 +1153,190 @@ fn save_result(ui: &mut Ui, app: &mut PopperApp) {
     }
 }
 
+pub(crate) fn flush_capture_preferences(app: &mut PopperApp) {
+    let Some(a) = app.capture.active.as_mut() else {
+        return;
+    };
+    let Some((color, width, _)) = a.pending_prefs.take() else {
+        return;
+    };
+    match app
+        .settings
+        .update_capture_preferences(color.clone(), width)
+    {
+        Ok(()) => {
+            app.public_settings.capture.color = color;
+            app.public_settings.capture.line_width = width;
+        }
+        Err(e) => a.error = Some(format!("无法保存标注偏好：{e}")),
+    }
+}
+
 pub(crate) fn show(ui: &mut Ui, app: &mut PopperApp) {
     save_result(ui, app);
     let Some(a) = app.capture.active.as_mut() else {
         return;
     };
+    let blurred = !a.demo
+        && !a.saving
+        && a.mode == CaptureMode::Frozen
+        && !capture::surface::is_foreground(ui);
+    let elapsed = ui.local_mut(
+        "capture-blur",
+        || None::<Instant>,
+        |since| {
+            if blurred {
+                Some(since.get_or_insert_with(Instant::now).elapsed())
+            } else {
+                *since = None;
+                None
+            }
+        },
+    );
+    if let Some(elapsed) = elapsed {
+        a.shift_color_toggle = false;
+        if elapsed >= Duration::from_millis(120) {
+            ui.request_close();
+            return;
+        }
+        ui.request_repaint_after(Duration::from_millis(60));
+    }
     let (w, h) = ui.window_size();
     if w <= 0. || h <= 0. {
         return;
     }
     let fit_scale = (w / a.screen.width as f32).min(h / a.screen.height as f32);
     let scale = fit_scale.min(1. / a.scale as f32);
-    let v = View {
-        w,
-        h,
-        scale,
-        button_height: ui.theme().control_height_sm,
-    };
+    let v = View { w, h, scale };
     let (iw, ih) = (
         a.screen.width as f32 * scale,
         a.screen.height as f32 * scale,
     );
     let editing = a.text_draft.is_some();
-    if !a.saving && ui.take_key(Key::Escape) {
-        if editing {
-            a.text_draft = None
-        } else {
-            ui.request_close();
-            return;
-        }
-    }
-    let enabled = !editing && !a.saving;
-    if enabled && !ui.input().command && ui.input().shift && !a.shift_down {
-        a.color_format = match a.color_format {
-            CaptureColorFormat::Hex => CaptureColorFormat::Rgb,
-            CaptureColorFormat::Rgb => CaptureColorFormat::Hex,
-        };
-    }
-    a.shift_down = ui.input().shift;
-    if enabled && a.drag.is_none() {
-        if ui.take_key(Key::Undo) {
-            history(a, false)
-        }
-        if ui.take_key(Key::Redo) {
-            history(a, true)
-        }
-    }
-    let input = ui.input();
-    let mut lens = None;
-    if input.cancel {
-        a.drag = None;
-        a.draft_annotation = None;
-    } else if enabled && let Some(pos) = input.pointer {
-        let pixel = v.pixel(a, pos);
-        let over_bar = a
-            .selection
-            .is_some_and(|r| dock(&v, r).contains(pos.0, pos.1));
-        let inside = pos.0 >= 0. && pos.1 >= 0. && pos.0 < iw && pos.1 < ih;
-        if a.drag.is_none() && inside && !over_bar {
-            if a.selection.is_none() {
-                hover(a, pixel, input.scroll)
-            }
-            if input.pressed {
-                a.error = None;
-                begin(a, &v, pos, pixel)
-            }
-        }
-        // Rectangle edges may reach the exclusive image boundary. Samples never do.
-        let end = if matches!(a.drag, Some(Drag::Select(_) | Drag::Adjust { .. })) {
-            (
-                (pos.0 / scale).floor().clamp(0., a.screen.width as f32) as i32,
-                (pos.1 / scale).floor().clamp(0., a.screen.height as f32) as i32,
-            )
-        } else {
-            pixel
-        };
-        drag(a, end, input.released);
-        if inside
-            && (a.selection.is_none()
-                || matches!(a.drag, Some(Drag::Select(_) | Drag::Adjust { .. })))
-        {
-            let (x, y) = pixel;
-            if let Ok(value) = color::sample(&a.base_image, CapturePoint { x, y }, a.color_format) {
-                if !input.command && input.text.eq_ignore_ascii_case("c") {
-                    match platform::copy_to_clipboard(Some(ui), &value) {
-                        Ok(()) => {
-                            a.color_notice = Some(Instant::now());
-                            ui.request_repaint_after(Duration::from_millis(1250))
-                        }
-                        Err(e) => a.error = Some(e),
-                    }
-                }
-                lens = Some((pos, value));
-            }
-        }
-    } else if input.released || !input.down {
-        a.drag = None;
-        a.draft_annotation = None;
-    }
+    let was_saving = a.saving;
     let prefs = (a.color.clone(), a.line_width);
-    let mut output = None;
+    let mut output = if blurred { None } else { interact(ui, a, &v) };
+    if output.is_some() || a.saving {
+        a.drag = None;
+        a.draft_annotation = None;
+    }
+    let mut error_rect = None;
+    // Stack anchors every full-screen canvas at the same top-left origin.
     ui.stack()
         .size(w, h)
         .bg(Color::hex(0x101522))
-        .children(|ui| {
+        .children_with_response(|ui| {
             ui.image(&a.base_bitmap).size(iw, ih);
-            ui.canvas(w, h).paint(|p| {
+            ui.canvas(w, h).pointer_events_none().paint(|p| {
                 overlay(p, a, &v);
-                if let Some((pos, value)) = lens {
-                    magnifier(p, a, &v, pos, &value)
+                if !a.saving && a.text_draft.is_none() {
+                    help(p, a, &v)
                 }
             });
-            if a.text_draft.is_some() {
-                editor(ui, a, &v)
-            } else if let Some(r) = a.selection
-                && a.drag.is_none()
+            // Leaving this tiny hit target wakes CPUI on motion without polling.
+            if let Some((x, y)) = ui.input().pointer
                 && !a.saving
+                && a.text_draft.is_none()
+                && !over_toolbar(a, &v, (x, y))
             {
-                output = toolbar(ui, a, dock(&v, r), r)
-            }
-            let copied = a
-                .color_notice
-                .is_some_and(|t| t.elapsed() < Duration::from_millis(1200));
-            if let Some(message) = a.error.as_deref().or(copied.then_some("已复制颜色")) {
                 ui.row()
-                    .offset(12, 12)
-                    .p(8)
-                    .rounded(6)
-                    .bg(if a.error.is_some() {
-                        Color::hex(0xa12531)
-                    } else {
-                        Color::hex(0x166049)
-                    })
+                    .offset((x - 0.25).max(0.), (y - 0.25).max(0.))
+                    .size(0.5, 0.5)
                     .children(|ui| {
-                        ui.text(message).text_color(Color::hex(0xffffff));
+                        ui.canvas(0.5, 0.5).paint(|_| {});
                     });
             }
+            if lens_active(a) {
+                magnifier(ui, a, &v)
+            }
+            if a.text_draft.is_some() {
+                editor(ui, a, &v, editing)
+            } else if let Some(r) = a.selection
+                && !matches!(
+                    a.drag,
+                    Some(Drag::Select { .. } | Drag::Resize { .. } | Drag::Move { .. })
+                )
+                && !a.saving
+            {
+                output = ui
+                    .key("capture-toolbar", |ui| toolbar(ui, a, &v, r))
+                    .or(output.take())
+            }
+            if a.saving {
+                ui.row()
+                    .offset(0., h - 60.)
+                    .w(w)
+                    .justify_center()
+                    .children(|ui| {
+                        ui.row()
+                            .px(18)
+                            .py(10)
+                            .rounded(8)
+                            .border(1, Color::hex(0xffffff).alpha(0.13))
+                            .bg(Color::hex(0x171b25).alpha(0.92))
+                            .children(|ui| {
+                                ui.text("正在处理图片…")
+                                    .text_size(13)
+                                    .text_color(Color::hex(0xf5f5f5));
+                            });
+                    });
+            }
+            if let Some(message) = a.error.as_deref() {
+                let mut close = false;
+                ui.row()
+                    .offset(0., 20.)
+                    .w(w)
+                    .justify_center()
+                    .children(|ui| {
+                        let (_, response) = ui
+                            .row()
+                            .px(14)
+                            .py(10)
+                            .gap(12)
+                            .items_center()
+                            .rounded(8)
+                            .text_color(Color::hex(0xffffff))
+                            .bg(Color::hex(0x7f2833))
+                            .children_with_response(|ui| {
+                                ui.text(message).text_color(Color::hex(0xffffff));
+                                close = ui
+                                    .button("×")
+                                    .ghost()
+                                    .small()
+                                    .w(22)
+                                    .aria_label("关闭错误提示")
+                                    .clicked();
+                            });
+                        error_rect = Some(response.rect());
+                    });
+                if close {
+                    a.error = None;
+                }
+            }
         });
+    ui.local_mut("capture-error", || None, |rect| *rect = error_rect);
     // Buttons and the editor can update the scene after the canvas was painted.
     if ui.input().released || editing && a.text_draft.is_none() {
         ui.request_repaint();
     }
     if prefs.0 != a.color || prefs.1 != a.line_width {
-        match app
-            .settings
-            .update_capture_preferences(a.color.clone(), a.line_width)
-        {
-            Ok(()) => {
-                app.public_settings.capture.color.clone_from(&a.color);
-                app.public_settings.capture.line_width = a.line_width;
-            }
-            Err(e) => {
-                (a.color, a.line_width) = prefs;
-                a.error = Some(format!("无法保存标注偏好：{e}"))
-            }
+        a.pending_prefs = Some((a.color.clone(), a.line_width, Instant::now()));
+    }
+    let open_save = a.saving && !was_saving;
+    if let Some((_, _, changed)) = &a.pending_prefs {
+        let remaining = Duration::from_millis(250).saturating_sub(changed.elapsed());
+        if remaining.is_zero() || output.is_some() || open_save || a.mode != CaptureMode::Frozen {
+            flush_capture_preferences(app);
+            ui.request_repaint();
+        } else {
+            ui.request_repaint_after(remaining);
         }
     }
+    if open_save {
+        save(ui);
+    }
     if let Some(action) = output {
-        match capture::output(app, action) {
+        match capture::output(ui, app, action) {
             Ok(()) => ui.request_close(),
             Err(e) => {
                 if let Some(a) = app.capture.active.as_mut() {

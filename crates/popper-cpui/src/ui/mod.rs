@@ -1,4 +1,5 @@
 pub mod capture;
+pub mod capture_bar;
 mod icons;
 pub mod pin;
 pub mod pin_toolbar;

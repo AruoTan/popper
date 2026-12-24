@@ -8,33 +8,10 @@ use crate::{
 };
 use cpui::{Color, FileDialog, FileDialogOutcome, Key, Rect, Ui};
 use popper_core::capture::{CaptureRect, ScrollStatus};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const POLL: Duration = Duration::from_millis(50);
 const SAVE: &str = "scroll-save-png";
-
-fn enter(ui: &Ui, active: &mut ActiveCapture) -> Result<(), String> {
-    // Exclude the frozen overlay before the producer can sample its first frame.
-    if !active.demo {
-        surface::set_exclude_from_capture(ui, true)?;
-    }
-    #[cfg(windows)]
-    if !active.demo {
-        active.overlay_hwnd = surface::hwnd_from_ui(ui).ok_or("截图窗口句柄不可用")?;
-    }
-    active.begin_scroll()?;
-    let state = active.scroll.as_mut().unwrap();
-    if !active.demo {
-        surface::apply_passthrough_hole(
-            ui,
-            active.screen,
-            Some(state.selection),
-            &[state.layout.panel, state.layout.toolbar],
-        )?;
-        state.surface_applied = true;
-    }
-    Ok(())
-}
 
 fn restore(ui: &Ui, active: &mut ActiveCapture) {
     if let Some(mut state) = active.scroll.take() {
@@ -56,7 +33,64 @@ enum Action {
     Cancel,
 }
 
+fn viewport(ui: &mut Ui, w: f32, h: f32, target_y: f32, target_h: f32) {
+    let color = Color::hex(0x48cb85);
+    let target_h = target_h.max(4.).min(h);
+    let target_y = target_y.clamp(0., h - target_h);
+    let now = Instant::now();
+    let (y, height, moving) = ui.local_mut(
+        "scroll-viewport-motion",
+        || (target_y, target_h, target_y, target_h, now),
+        |motion| {
+            let (from_y, from_h, to_y, to_h, started) = *motion;
+            let t = (now.duration_since(started).as_secs_f32() / 0.160).min(1.);
+            let ease = 1. - (1. - t).powi(3);
+            let y = from_y + (to_y - from_y) * ease;
+            let height = from_h + (to_h - from_h) * ease;
+            let changed = (to_y - target_y).abs() > 0.5 || (to_h - target_h).abs() > 0.5;
+            if changed {
+                *motion = (y, height, target_y, target_h, now);
+            }
+            (
+                y,
+                height,
+                changed || (t < 1. && (from_y != to_y || from_h != to_h)),
+            )
+        },
+    );
+    if moving {
+        ui.request_repaint_after(Duration::from_millis(16));
+    }
+    let height = height.min(h);
+    let y = y.clamp(0., h - height);
+    let edge = 2_f32.min(w).min(height);
+    ui.canvas(w, h).paint(|p| {
+        p.rect(Rect::new(0., y, w, height), color.alpha(0.10));
+        for r in [
+            Rect::new(0., y, w, edge),
+            Rect::new(0., y + height - edge, w, edge),
+            Rect::new(0., y, edge, height),
+            Rect::new(w - edge, y, edge, height),
+        ] {
+            p.rect(r, color);
+        }
+    });
+}
+
 fn controls(ui: &mut Ui, active: &ActiveCapture, state: &ScrollSessionState) -> Option<Action> {
+    const PENDING: &str = "scroll-pending-right-close";
+    let mut right_cancel = false;
+    let mut right_pending = false;
+    if ui.local(PENDING, || false) || (!active.saving && ui.input().secondary) {
+        let down = surface::secondary_button_down();
+        ui.local_mut(PENDING, || false, |pending| *pending = down);
+        if down {
+            right_pending = true;
+            ui.request_repaint_after(Duration::from_millis(8));
+        } else {
+            right_cancel = true;
+        }
+    }
     let (w, h) = ui.window_size();
     let scale = (w / active.screen.width as f32).min(h / active.screen.height as f32);
     let rect = |r: CaptureRect| {
@@ -67,6 +101,9 @@ fn controls(ui: &mut Ui, active: &ActiveCapture, state: &ScrollSessionState) -> 
             r.height as f32 * scale,
         )
     };
+    let progress = &state.progress;
+    let unmatched = !state.stopped && progress.status == ScrollStatus::Unmatched;
+    let border_color = Color::hex(if unmatched { 0xedb451 } else { 0x48cb85 });
     let area = rect(state.selection);
     let mut panel = rect(state.layout.panel);
     let bar = rect(state.layout.toolbar);
@@ -75,10 +112,12 @@ fn controls(ui: &mut Ui, active: &ActiveCapture, state: &ScrollSessionState) -> 
     }
     let mut action = None;
     ui.stack().size(w, h).children(|ui| {
-        ui.image(&active.base_bitmap).size(
-            active.screen.width as f32 * scale,
-            active.screen.height as f32 * scale,
-        );
+        if active.demo {
+            ui.image(&active.base_bitmap).size(
+                active.screen.width as f32 * scale,
+                active.screen.height as f32 * scale,
+            );
+        }
         ui.canvas(w, h).paint(|p| {
             let Rect {
                 x,
@@ -94,7 +133,7 @@ fn controls(ui: &mut Ui, active: &ActiveCapture, state: &ScrollSessionState) -> 
                 Rect::new(0., y, x, height),
                 Rect::new(right, y, w - right, height),
             ] {
-                p.rect(mask, Color::hex(0x081126).alpha(0.52));
+                p.rect(mask, Color::hex(0x000000).alpha(0.40));
             }
             for edge in [
                 Rect::new(x - 2., y - 2., width + 4., 2.),
@@ -102,98 +141,87 @@ fn controls(ui: &mut Ui, active: &ActiveCapture, state: &ScrollSessionState) -> 
                 Rect::new(x - 2., y, 2., height),
                 Rect::new(right, y, 2., height),
             ] {
-                p.rect(edge, Color::hex(0x32d9ff));
+                p.rect(edge, border_color);
             }
         });
-        let progress = &state.progress;
-        let (label, color) = if state.stopped {
-            ("已停止", 0x475569)
-        } else {
-            match progress.status {
-                ScrollStatus::Appended => ("拼接中", 0x08765a),
-                ScrollStatus::Unchanged => ("等待滚动", 0x365782),
-                ScrollStatus::Unmatched => ("未匹配，请回滚", 0xb45309),
-                ScrollStatus::Tracked => ("定位中", 0x2563eb),
-                ScrollStatus::Limit => ("已达上限", 0xa12531),
-            }
-        };
-        let simulate = state.stitcher.is_some();
-        let chrome = if simulate { 108. } else { 76. };
-        let (bw, bh) = state
-            .preview_bitmap
-            .as_ref()
-            .map(|b| b.size())
-            .unwrap_or((1, 1));
-        let fit = ((panel.w - 16.).max(1.) / bw as f32).min((panel.h - chrome).max(1.) / bh as f32);
-        let height = bh as f32 * fit + chrome;
-        ui.column()
-            .offset(panel.x, (panel.y + panel.h - height).max(0.))
-            .size(panel.w, height)
-            .p(8)
-            .gap(4)
-            .items_center()
-            .rounded(10)
-            .bg_surface()
-            .children(|ui| {
-                if let Some(bitmap) = &state.preview_bitmap {
-                    ui.image(bitmap).size(bw as f32 * fit, bh as f32 * fit);
-                }
-                ui.text(format!("{} × {}", progress.width, progress.height));
-                ui.row()
-                    .rounded(6)
-                    .p(3)
-                    .bg(Color::hex(color))
-                    .children(|ui| {
-                        ui.text(label).text_color(Color::hex(0xffffff));
-                    });
-                if simulate && ui.button("模拟滚动帧").small().clicked() {
+
+        if let Some(bitmap) = &state.preview_bitmap {
+            let fit = (panel.w / progress.width as f32).min(panel.h / progress.height as f32);
+            let width = progress.width as f32 * fit;
+            let height = progress.height as f32 * fit;
+            let left = if panel.x < area.x
+                || state.layout.panel.x as u32 + state.layout.panel.width >= active.screen.width
+            {
+                panel.x + panel.w - width
+            } else {
+                panel.x
+            };
+            ui.stack()
+                .offset(left, panel.y + panel.h - height)
+                .size(width, height)
+                .bg(Color::hex(0xffffff))
+                .shadow(8, 2, Color::hex(0x000000).alpha(0.40))
+                .children(|ui| {
+                    ui.image(bitmap).size(width, height);
+                    viewport(
+                        ui,
+                        width,
+                        height,
+                        progress.viewport.y as f32 * fit,
+                        progress.viewport.height as f32 * fit,
+                    );
+                });
+        }
+        let message = active.error.as_deref().or(match progress.status {
+            ScrollStatus::Unmatched if unmatched => Some("滚回已截取的位置后继续"),
+            ScrollStatus::Limit if !state.stopped => Some("已达到长图容量上限，请输出图片"),
+            _ => None,
+        });
+        if let Some(message) = message {
+            ui.column()
+                .offset(panel.x, panel.y)
+                .size(panel.w, panel.h)
+                .justify_end()
+                .children(|ui| {
+                    ui.column()
+                        .w_fill()
+                        .p(8)
+                        .bg(Color::hex(0x742732).alpha(0.96))
+                        .children(|ui| {
+                            ui.text(message)
+                                .text_size(12)
+                                .text_color(Color::hex(0xfff0f0));
+                        });
+                });
+        }
+        if state.stitcher.is_some() && progress.status != ScrollStatus::Limit {
+            ui.row().offset(panel.x, panel.y).children(|ui| {
+                if ui.button("模拟滚动帧").small().clicked() {
                     action = Some(Action::Simulate);
                 }
             });
-        ui.row()
-            .offset(bar.x, bar.y)
-            .size(bar.w, bar.h)
-            .items_center()
-            .rounded(10)
-            .bg_surface()
-            .p(4)
-            .gap(2)
-            .children(|ui| {
-                let unit = (bar.w - 16.) / 16.;
-                for (label, weight, choice) in [
-                    ("复制", 2.8, Action::Output(Output::Copy)),
-                    ("保存 PNG", 4.5, Action::Save),
-                    ("贴图", 2.8, Action::Output(Output::Pin)),
-                    ("问 AI", 3.1, Action::Output(Output::Ask)),
-                    ("取消", 2.8, Action::Cancel),
-                ] {
-                    if ui
-                        .button(label)
-                        .small()
-                        .w(unit * weight)
-                        .disabled(active.saving)
-                        .clicked()
-                    {
-                        action = Some(choice);
-                    }
-                }
+        }
+        use super::capture_bar::{OutputAction, output_toolbar};
+        if let Some(choice) = output_toolbar(ui, bar, active.saving) {
+            action = Some(match choice {
+                OutputAction::Save => Action::Save,
+                OutputAction::Pin => Action::Output(Output::Pin),
+                OutputAction::Ask => Action::Output(Output::Ask),
+                OutputAction::Copy => Action::Output(Output::Copy),
             });
-        if let Some(error) = &active.error {
-            ui.row()
-                .offset(12, 12)
-                .p(8)
-                .rounded(6)
-                .bg(Color::hex(0xa12531))
-                .children(|ui| {
-                    ui.text(error).text_color(Color::hex(0xffffff));
-                });
         }
     });
-    action
+    if right_cancel {
+        Some(Action::Cancel)
+    } else if right_pending {
+        None
+    } else {
+        action
+    }
 }
 
 // Continue the selected pixels with deterministic rows, retaining overlap between frames.
-fn simulate(active: &mut ActiveCapture) -> Result<(), String> {
+fn simulate(ui: &Ui, active: &mut ActiveCapture) -> Result<(), String> {
     let state = active.scroll.as_mut().unwrap();
     let r = state.selection;
     let offset = state.progress.height - r.height + r.height / 4;
@@ -209,14 +237,14 @@ fn simulate(active: &mut ActiveCapture) -> Result<(), String> {
         }
     });
     state.progress = state.stitcher.as_mut().unwrap().push(frame);
-    state.poll()
+    state.poll(ui, active.screen, active.scale)
 }
 
 fn dispatch(ui: &mut Ui, app: &mut PopperApp, action: Action) -> Result<bool, String> {
     let active = app.capture.active.as_mut().unwrap();
     match action {
         Action::Cancel => return Ok(true),
-        Action::Simulate => return simulate(active).map(|_| false),
+        Action::Simulate => return simulate(ui, active).map(|_| false),
         _ => active.finish_scroll()?,
     }
     if let Action::Output(output) = action {
@@ -229,7 +257,7 @@ fn dispatch(ui: &mut Ui, app: &mut PopperApp, action: Action) -> Result<bool, St
             width: image.width(),
             height: image.height(),
         };
-        let result = capture::output_image(app, output, image, bounds);
+        let result = capture::output_image(ui, app, output, image, bounds);
         app.capture.active.as_mut().unwrap().scroll = Some(state);
         result.map(|_| true)
     } else {
@@ -248,7 +276,7 @@ fn dispatch(ui: &mut Ui, app: &mut PopperApp, action: Action) -> Result<bool, St
 pub(crate) fn show(ui: &mut Ui, app: &mut PopperApp) {
     let active = app.capture.active.as_mut().unwrap();
     if active.scroll.is_none()
-        && let Err(error) = enter(ui, active)
+        && let Err(error) = active.begin_scroll(ui)
     {
         restore(ui, active);
         active.error = Some(error);
@@ -256,12 +284,27 @@ pub(crate) fn show(ui: &mut Ui, app: &mut PopperApp) {
         return;
     }
     let state = active.scroll.as_mut().unwrap();
-    if !state.stopped {
+    if !state.stopped && state.progress.status != ScrollStatus::Limit {
         if state.preview_bitmap.is_none() || state.last_poll.elapsed() >= POLL {
-            active.error = state.poll().err();
+            active.error = state.poll(ui, active.screen, active.scale).err();
         }
-        ui.request_repaint_after(POLL);
+        if state.progress.status != ScrollStatus::Limit {
+            ui.request_repaint_after(POLL.saturating_sub(state.last_poll.elapsed()));
+        }
     }
+    let escape = ui.take_key(Key::Escape);
+    #[cfg(windows)]
+    let escape = if !active.demo {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE};
+        let down = unsafe { GetAsyncKeyState(VK_ESCAPE.0 as i32) } < 0;
+        let pressed = (escape || down) && !state.escape_down;
+        state.escape_down = down;
+        ui.request_repaint_after(Duration::from_millis(32));
+        pressed
+    } else {
+        escape
+    };
+    let cancel = escape && !active.saving;
     if active.saving
         && let Some(outcome) = ui.file_dialog_outcome(SAVE)
     {
@@ -280,10 +323,10 @@ pub(crate) fn show(ui: &mut Ui, app: &mut PopperApp) {
                 return;
             }
             Some(Err(e)) => active.error = Some(format!("保存失败：{e}")),
-            None => {}
+            None => active.error = Some("采集已停止，内容已保留，可重新输出".into()),
         }
     }
-    let action = if ui.take_key(Key::Escape) {
+    let action = if cancel {
         Some(Action::Cancel)
     } else {
         controls(ui, active, active.scroll.as_ref().unwrap())

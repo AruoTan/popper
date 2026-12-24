@@ -8,6 +8,13 @@ use popper_core::{
 use std::sync::{Arc, mpsc::Sender};
 
 pub enum UiEvent {
+    CaptureCandidates {
+        session_id: String,
+        query: crate::capture::hover::HoverQuery,
+        target_index: Option<usize>,
+        candidates: Vec<popper_core::capture::CaptureCandidate>,
+        pending: bool,
+    },
     OpenPin(String),
     OpenQuickAsk,
     OutputError(String),

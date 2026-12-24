@@ -261,12 +261,13 @@ impl PopperApp {
         self.sync_pin_visibility(app);
         if let Some(pin) = self.capture.pins.iter().find(|p| p.id == id) {
             let (light, dark) = theme::themes(&self.public_settings);
-            let opts = platform::pin_window_options(pin.bounds, pin.always_on_top);
+            let pad = ui::pin::SHADOW_PAD;
+            let image = pin.logical_bounds();
             app.open_window(
                 window_pin(id),
-                opts.decorations(false)
-                    .resizable(false)
-                    .size(pin.bounds.width as f32, pin.bounds.height as f32)
+                platform::pin_window_options(pin.always_on_top)
+                    .position(image.x - pad, image.y - pad)
+                    .size(image.w + 2. * pad, image.h + 2. * pad)
                     .themes(light, dark),
             );
         }
@@ -668,6 +669,7 @@ impl PopperApp {
 impl App for PopperApp {
     fn close_requested(&mut self, window: Window) -> bool {
         if window == window_capture() && self.capture.active.is_some() {
+            ui::capture::flush_capture_preferences(self);
             self.capture.cancel_capture();
             self.resume_monitor();
         }
@@ -687,7 +689,7 @@ impl App for PopperApp {
         {
             let id = pin.id.clone();
             self.pending_close.push(window_pin_toolbar(&id));
-            self.capture.close_pin(&id);
+            self.capture.close_pin(&id, pin.interaction.destroy);
         }
         if window == window_quick_ask() {
             self.quick_ask.pending_placement = None;
@@ -714,6 +716,7 @@ impl App for PopperApp {
     }
     fn update(&mut self, app: &mut AppControl<'_>) {
         if self.pending_quit {
+            ui::capture::flush_capture_preferences(self);
             self.capture.cancel_capture();
             app.quit();
             return;
@@ -745,17 +748,16 @@ impl App for PopperApp {
                     }
                 }
                 DesktopEvent::PastePin => {
-                    match self.capture.paste_pin_from_clipboard(&self.public_settings) {
+                    if self.capture.active.is_some() {
+                        continue;
+                    }
+                    match self.capture.paste_or_restore_pin(&self.public_settings) {
                         Ok(id) => self.open_pin(app, &id),
                         Err(e) => self.output_error(e),
                     }
                 }
-                DesktopEvent::RestorePin => match self.capture.restore_closed_pin() {
-                    Ok(id) => self.open_pin(app, &id),
-                    Err(e) => self.output_error(e),
-                },
                 DesktopEvent::TogglePins => {
-                    if self.capture.pins.is_empty() {
+                    if self.capture.active.is_some() || self.capture.pins.is_empty() {
                         continue;
                     }
                     self.capture.toggle_pins_visibility();
@@ -778,6 +780,7 @@ impl App for PopperApp {
                     self.sink.send(UiEvent::Selection(demo_selection()));
                 }
                 DesktopEvent::Quit => {
+                    ui::capture::flush_capture_preferences(self);
                     self.capture.cancel_capture();
                     app.quit();
                     return;
@@ -799,6 +802,30 @@ impl App for PopperApp {
         }
         while let Ok(event) = self.rx.try_recv() {
             match event {
+                UiEvent::CaptureCandidates {
+                    session_id,
+                    query,
+                    target_index,
+                    candidates,
+                    pending,
+                } => {
+                    if let Some(a) = &mut self.capture.active
+                        && a.id == session_id
+                        && a.selection.is_none()
+                        && a.mode == capture::session::CaptureMode::Frozen
+                    {
+                        let scale = 1. / a.scale as f32;
+                        a.hover.on_result(
+                            query,
+                            target_index,
+                            candidates,
+                            pending,
+                            &a.targets,
+                            a.screen,
+                            (scale, scale),
+                        );
+                    }
+                }
                 UiEvent::OpenPin(id) => self.open_pin(app, &id),
                 UiEvent::OpenQuickAsk => {
                     self.quick_ask.pending_placement = Some(WindowPlacement::QuickAskOnPoint(
@@ -1000,7 +1027,6 @@ impl App for PopperApp {
         }
         self.desktop.sync_pin_menu(
             (!self.capture.pins.is_empty()).then_some(self.capture.pins_visible),
-            self.capture.has_closed_pin(),
             self.diagnostics.trusted,
         );
     }

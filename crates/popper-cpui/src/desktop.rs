@@ -63,7 +63,6 @@ pub enum DesktopEvent {
     DemoCapture,
     PastePin,
     TogglePins,
-    RestorePin,
     #[cfg_attr(windows, allow(dead_code))] // Only CPUI reports asynchronous rejection.
     CaptureRejected,
     #[cfg_attr(windows, allow(dead_code))] // Only CPUI reports asynchronous rejection.
@@ -125,7 +124,7 @@ pub fn parse_popper_shortcut(value: &str) -> Option<Shortcut> {
 pub struct DesktopIntegration {
     instance: Option<SingleInstance>,
     tray: Option<Tray>,
-    pin_menu: (Option<bool>, bool),
+    pin_menu: Option<bool>,
     #[cfg(windows)]
     tray_light_theme: Option<bool>,
     #[cfg(windows)]
@@ -155,7 +154,7 @@ impl DesktopIntegration {
         Some(Self {
             instance,
             tray: None,
-            pin_menu: (None, false),
+            pin_menu: None,
             #[cfg(windows)]
             tray_light_theme: None,
             #[cfg(windows)]
@@ -169,9 +168,9 @@ impl DesktopIntegration {
             bound: false,
         })
     }
-    pub fn sync_pin_menu(&mut self, visible: Option<bool>, restore: bool, authorized: bool) {
-        if self.pin_menu != (visible, restore) {
-            self.pin_menu = (visible, restore);
+    pub fn sync_pin_menu(&mut self, visible: Option<bool>, authorized: bool) {
+        if self.pin_menu != visible {
+            self.pin_menu = visible;
             if self.tray.is_some() {
                 self.set_tray_enabled(true, authorized, None)
             }
@@ -218,7 +217,7 @@ impl DesktopIntegration {
             menu = menu
                 .item(TrayItem::new("ask", "快捷提问"))
                 .item(TrayItem::new("capture", "屏幕截图"));
-            if let Some(visible) = self.pin_menu.0 {
+            if let Some(visible) = self.pin_menu {
                 menu = menu.item(TrayItem::new(
                     "toggle-pins",
                     if visible {
@@ -228,9 +227,7 @@ impl DesktopIntegration {
                     },
                 ));
             }
-            if self.pin_menu.1 {
-                menu = menu.item(TrayItem::new("restore-pin", "恢复最近关闭的贴图"));
-            }
+            menu = menu.item(TrayItem::new("paste-pin", "贴出图片"));
             t.set_menu(
                 &menu
                     .item(TrayItem::new("settings", "设置"))
@@ -334,7 +331,7 @@ impl DesktopIntegration {
                         "grant" => DesktopEvent::Grant,
                         "capture" => DesktopEvent::Capture,
                         "toggle-pins" => DesktopEvent::TogglePins,
-                        "restore-pin" => DesktopEvent::RestorePin,
+                        "paste-pin" => DesktopEvent::PastePin,
                         "settings" => DesktopEvent::Settings,
                         "quit" => DesktopEvent::Quit,
                         "ask" => DesktopEvent::Ask,
