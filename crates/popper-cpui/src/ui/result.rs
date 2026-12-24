@@ -1,8 +1,7 @@
 use crate::{
     attachments::{SelectedAttachment, format_size, read_attachments_from_paths},
     bridge::{CpuiActionSink, UiEvent},
-    markdown, platform,
-    theme::{self, PillTone},
+    markdown, platform, theme,
 };
 use base64::Engine;
 use cpui::{FileDialog, IconName, Shortcut, Ui};
@@ -61,6 +60,7 @@ pub struct ResultSessionState {
     pub pinned: bool,
     pub file_dialog_open: bool,
     pub was_focused: bool,
+    pub blur_at: Option<Instant>,
     pub pointer_seen: bool,
     pub pointer_left_at: Option<Instant>,
     pub initial_placement: Option<platform::WindowPlacement>,
@@ -93,7 +93,10 @@ pub struct ResultSessionState {
     pub follow_up: String,
     pub follow_up_attachments: Vec<SelectedAttachment>,
     pub error: Option<String>,
+    pub notice: Option<String>,
     pub copied_feedback: Option<(usize, Instant)>,
+    pub copied_example: Option<(usize, Instant)>,
+    pub pending_lang_switch: Option<Lang>,
     pub editing_reply: Option<usize>,
     pub editing_draft: String,
     pub suggesting_query: bool,
@@ -441,9 +444,11 @@ impl ResultSessionState {
         let service = a.clone();
         if self.eudic_books.is_empty() {
             if self.eudic_loading {
-                ui.spinner();
+                ui.row().w(96).h(28).center().children(|ui| {
+                    ui.spinner().size(14);
+                });
             } else if self.eudic_status.is_none()
-                || dictionary_button(ui, Lucide::BookOpen, "我的生词本")
+                || dictionary_button(ui, Lucide::BookOpen, "加载生词本")
             {
                 self.eudic_loading = true;
                 sink.spawn(async move {
@@ -461,30 +466,38 @@ impl ResultSessionState {
                 return;
             };
             let p = theme::palette(ui);
+            let star_color = ui.theme().warning;
             let mut add = false;
             ui.row().items_center().gap(4).children(|ui| {
                 eudic_book_select(ui, &self.session_id, &mut category, &options);
                 let slot = ui.row().size(28, 28).center().rounded_md();
                 if self.eudic_loading {
                     slot.children(|ui| {
-                        ui.spinner();
+                        ui.spinner().size(14);
                     });
                     return;
                 }
                 let collected = self.eudic_collected_books.contains(&category);
-                let (_, response) =
-                    slot.hover(|s| s.bg(p.accent_soft))
-                        .children_with_response(|ui| {
-                            if collected {
-                                let star_color = cpui::Color::hex(0xf59e0b);
-                                ui.lucide(Lucide::Star)
-                                    .size(15)
-                                    .color(star_color)
-                                    .fill(star_color);
-                            } else {
-                                ui.lucide(Lucide::Star).size(15);
-                            }
-                        });
+                let (_, response) = slot
+                    .hover(|s| s.bg(p.accent_soft))
+                    .children_with_response(|ui| {
+                        if collected {
+                            ui.lucide(Lucide::Star)
+                                .size(15)
+                                .color(star_color)
+                                .fill(star_color);
+                        } else {
+                            ui.lucide(Lucide::Star).size(15);
+                        }
+                    });
+                ui.tooltip(
+                    &response,
+                    if collected {
+                        "已加入该生词本"
+                    } else {
+                        "加入生词本"
+                    },
+                );
                 add = response.clicked() && !collected;
             });
             self.eudic_selected_book = Some(category.clone());
@@ -547,6 +560,7 @@ impl ResultSessionState {
                     .text_color(t.muted_foreground);
                 let input = theme::blinking_caret(ui, ("dict-query", &self.session_id), |ui| {
                     ui.text_input(&mut self.dictionary_query_input)
+                        .placeholder("输入单词…")
                         .w_fill()
                         .unframed()
                         .response()
@@ -567,7 +581,7 @@ impl ResultSessionState {
         if !clicked {
             theme::focus_input(ui, &frame, &input);
         }
-        let submit = clicked || input.submitted();
+        let submit = clicked || (ui.input().preedit.is_empty() && input.submitted());
         if submit {
             ui.clear_focus();
             self.suggestion_pressed = false;
@@ -592,18 +606,56 @@ impl ResultSessionState {
     ) {
         match d.status.as_str() {
             "loading" => {
-                ui.text("正在查询…").muted();
+                ui.row().items_center().gap(6).children(|ui| {
+                    ui.spinner().size(15);
+                    ui.text("正在查询…").muted();
+                });
             }
             "missing" => {
-                ui.text("没有找到词典释义").muted();
+                ui.row().items_center().gap(8).children(|ui| {
+                    ui.text("没有找到词典释义").muted();
+                    if ui.button("改用 AI 翻译").small().outline().clicked() {
+                        self.retry(a, sink, None, self.target_language);
+                    }
+                });
             }
             "cancelled" => {
-                ui.text("查询已停止").muted();
+                ui.row().items_center().gap(8).children(|ui| {
+                    ui.text("查询已停止").muted();
+                    if ui.button("重新查询").small().outline().clicked() {
+                        self.lookup(a, sink, &d.query.clone());
+                    }
+                });
             }
             _ => {}
         }
         if let Some(msg) = d.error.as_ref().or(d.suggestion_error.as_ref()) {
-            ui.text(msg);
+            let t = ui.theme();
+            let danger = t.danger;
+            ui.row()
+                .w_fill()
+                .pr(8)
+                .gap(8)
+                .items_center()
+                .rounded_md()
+                .overflow_hidden()
+                .bg_surface()
+                .border(1., t.border)
+                .children(|ui| {
+                    ui.column().w(3).h_fill().bg(danger).children(|_| {});
+                    ui.row()
+                        .w_fill()
+                        .py(8)
+                        .gap(6)
+                        .items_center()
+                        .children(|ui| {
+                            ui.icon(IconName::Warning).size(14).text_color(danger);
+                            ui.text(msg).text_sm().w_fill();
+                            if ui.button("重试").small().ghost().clicked() {
+                                self.lookup(a, sink, &d.query.clone());
+                            }
+                        });
+                });
         }
         if let Some(entry) = &d.entry {
             if let Some(width) = left {
@@ -647,7 +699,7 @@ impl ResultSessionState {
                     else {
                         continue;
                     };
-                    if ui
+                    let (_, response) = ui
                         .row()
                         .h(t.control_height_sm)
                         .px(10)
@@ -660,9 +712,8 @@ impl ResultSessionState {
                         .children_with_response(|ui| {
                             ui.text(format!("{label} /{phone}/")).text_sm();
                             ui.icon(IconName::Volume).size(t.font_size_sm + 2.0);
-                        })
-                        .1
-                        .clicked()
+                        });
+                    if response.clicked()
                     {
                         let session_id = self.session_id.clone();
                         let tx = sink.clone();
@@ -709,7 +760,10 @@ impl ResultSessionState {
                 if senses.len() > 1 {
                     for (i, sense) in senses.iter().enumerate() {
                         ui.row().w_fill().items_start().gap(6).children(|ui| {
-                            ui.text(format!("{}.", i + 1)).muted().text_sm();
+                            ui.text(format!("{}.", i + 1))
+                                .muted()
+                                .text_sm()
+                                .tabular_nums(true);
                             ui.text(*sense).w_fill().selectable();
                         });
                     }
@@ -720,18 +774,20 @@ impl ResultSessionState {
                 }
             };
             if let Some(pos) = pos {
+                let muted = t.muted_foreground;
                 ui.column().w_fill().gap(3).children(|ui| {
                     ui.row().w_fill().items_start().gap(4).children(|ui| {
-                        ui.text("•").w(14).text_color(accent_color);
-                        ui.text(pos).font_bold().text_color(accent_color);
+                        ui.text("•").w(14).text_color(muted);
+                        ui.text(pos).font_semibold();
                     });
                     ui.column().w_fill().pl(18).gap(4).children(render_senses);
                 });
             } else if senses.len() > 1 {
                 ui.column().w_fill().gap(4).children(render_senses);
             } else {
+                let muted = t.muted_foreground;
                 ui.row().w_fill().items_start().gap(4).children(|ui| {
-                    ui.text("•").w(14).text_color(accent_color);
+                    ui.text("•").w(14).text_color(muted);
                     ui.text(meaning).w_fill().selectable();
                 });
             }
@@ -740,7 +796,7 @@ impl ResultSessionState {
             ui.flow().w_fill().gap(6).children(|ui| {
                 for f in &entry.forms {
                     ui.row()
-                        .bordered()
+                        .bg(p.header_bg)
                         .rounded_md()
                         .px(10)
                         .py(4)
@@ -774,29 +830,32 @@ impl ResultSessionState {
                         ui.separator();
                     }
                     ui.row().w_fill().items_start().gap(6).children(|ui| {
-                        ui.text(format!("{}.", i + 1)).muted();
+                        ui.text(format!("{}.", i + 1)).muted().tabular_nums(true);
                         ui.column().w_fill().gap(3).children(|ui| {
                             ui.text(&ex.text).w_fill().selectable();
                             ui.text(&ex.translation).muted().w_fill().selectable();
                         });
-                        if ui
-                            .row()
-                            .size(26, 26)
-                            .center()
-                            .rounded_sm()
-                            .hover(|s| s.bg(p.accent_soft))
-                            .children_with_response(|ui| {
-                                let muted = ui.theme().muted_foreground;
-                                ui.icon(IconName::Copy).size(15).text_color(muted);
-                            })
-                            .1
-                            .clicked()
-                            && let Err(err) = platform::copy_to_clipboard(
+                        let copied = self
+                            .copied_example
+                            .is_some_and(|(idx, until)| idx == i && until > Instant::now());
+                        let (icon, label, color) = if copied {
+                            (IconName::Check, "已复制", ui.theme().success)
+                        } else {
+                            (IconName::Copy, "复制例句", ui.theme().muted_foreground)
+                        };
+                        if reply_icon(ui, icon, label, color, false) {
+                            match platform::copy_to_clipboard(
                                 Some(ui),
                                 &format!("{}\n{}", ex.text, ex.translation),
-                            )
-                        {
-                            self.error = Some(err);
+                            ) {
+                                Ok(()) => {
+                                    let delay = Duration::from_millis(1400);
+                                    self.copied_example = Some((i, Instant::now() + delay));
+                                    ui.request_repaint();
+                                    ui.request_repaint_after(delay);
+                                }
+                                Err(err) => self.notice = Some(err),
+                            }
                         }
                     });
                 }
@@ -852,7 +911,7 @@ fn dictionary_button(ui: &mut Ui<'_>, icon: cpui_icon::VectorIcon, label: &str) 
         .clicked()
 }
 fn icon(ui: &mut Ui<'_>, name: IconName, label: &str) -> bool {
-    ui.button("")
+    ui.button(label)
         .icon(name)
         .icon_only()
         .small()
@@ -888,23 +947,27 @@ pub fn show(
             .children(|ui| result_card(ui, s, a, sink, settings))
     })
 }
-fn reply_icon(ui: &mut Ui<'_>, icon: IconName, color: cpui::Color, disabled: bool) -> bool {
-    let p = theme::palette(ui);
-    let button = ui.row().size(28, 28).center().rounded_sm();
-    let button = if disabled {
-        button.opacity(0.4)
-    } else {
-        button
-            .hover(|s| s.bg(p.hover_bg))
-            .active(|s| s.bg(p.active_bg))
-    };
-    button
-        .children_with_response(|ui| {
-            ui.icon(icon).size(15).text_color(color);
-        })
-        .1
-        .clicked()
-        && !disabled
+fn reply_icon(
+    ui: &mut Ui<'_>,
+    icon: IconName,
+    label: &str,
+    color: cpui::Color,
+    disabled: bool,
+) -> bool {
+    let mut t = ui.theme();
+    t.foreground = color;
+    t.disabled_opacity = 0.4;
+    ui.with_theme(t, |ui| {
+        ui.button(label)
+            .icon(icon)
+            .icon_only()
+            .small()
+            .ghost()
+            .disabled(disabled)
+            .tooltip(label)
+            .clicked()
+            && !disabled
+    })
 }
 
 fn render_thinking(
@@ -931,11 +994,15 @@ fn render_thinking(
     };
     let mut just_expanded = false;
     ui.column().w_fill().gap(6).children(|ui| {
+        let p = theme::palette(ui);
         let (_, trigger) = ui
             .row()
             .items_center()
             .gap(6)
-            .py(2)
+            .px(6)
+            .py(4)
+            .rounded_sm()
+            .hover(|s| s.bg(p.hover_bg))
             .children_with_response(|ui| {
                 if thinking_active {
                     ui.spinner().size(15);
@@ -1049,6 +1116,11 @@ fn render_reply(
                 s.suppress_auto_scroll = true;
             }
             if editing {
+                if ui.input().preedit.is_empty()
+                    && ui.shortcut_pressed(Shortcut::command(cpui::Key::Enter))
+                {
+                    *action = ReplyAction::SaveEdit(target);
+                }
                 let metrics = ui.font_system().metrics(cpui::Font::ui(t.font_size));
                 let line = (metrics.ascent + metrics.descent).ceil();
                 let advance = (t.font_size * 1.5).max(line).round();
@@ -1097,7 +1169,7 @@ fn render_reply(
                     if ui.button("取消").outline().small().clicked() {
                         *action = ReplyAction::CancelEdit;
                     }
-                    if ui.button("保存").primary().small().clicked() {
+                    if ui.button("保存修改").primary().small().clicked() {
                         *action = ReplyAction::SaveEdit(target);
                     }
                 });
@@ -1122,25 +1194,31 @@ fn render_reply(
                 .items_center()
                 .gap(4)
                 .children(|ui| {
-                    if reply_icon(ui, Edit, t.muted_foreground, running) {
+                    if reply_icon(ui, Edit, "编辑回复", t.muted_foreground, running) {
                         *action = ReplyAction::StartEdit(target);
                     }
-                    if reply_icon(ui, Refresh, t.muted_foreground, running) {
+                    if reply_icon(ui, Refresh, "重新生成", t.muted_foreground, running) {
                         *action = ReplyAction::Retry(target);
                     }
                     let copied = s
                         .copied_feedback
                         .is_some_and(|(id, until)| id == target && until > Instant::now());
-                    let (icon, color) = if copied {
-                        (Check, t.success)
+                    let (icon, label, color) = if copied {
+                        (Check, "已复制", t.success)
                     } else {
-                        (Copy, t.muted_foreground)
+                        (Copy, "复制回复", t.muted_foreground)
                     };
-                    if reply_icon(ui, icon, color, false) {
+                    if reply_icon(ui, icon, label, color, false) {
                         *action = ReplyAction::Copy(target, content.to_owned());
                     }
                     if count > 1 {
-                        if reply_icon(ui, ChevronLeft, t.muted_foreground, running || active == 0) {
+                        if reply_icon(
+                            ui,
+                            ChevronLeft,
+                            "上一版本",
+                            t.muted_foreground,
+                            running || active == 0,
+                        ) {
                             *action = ReplyAction::SwitchVersion(target, -1);
                         }
                         ui.text(format!("{} / {}", active + 1, count))
@@ -1150,6 +1228,7 @@ fn render_reply(
                         if reply_icon(
                             ui,
                             ChevronRight,
+                            "下一版本",
                             t.muted_foreground,
                             running || active + 1 >= count,
                         ) {
@@ -1284,11 +1363,7 @@ fn result_select_list<K: Clone + PartialEq, L: AsRef<str>>(
 
     // Padding, gap, checkmark and extra space for medium weight.
     let list_w = (max_text_w + 52.0).clamp(min_w, max_w);
-    let active_bg = if t.is_dark() {
-        cpui::Color::hex(0x4a90ff).alpha(0.22)
-    } else {
-        cpui::Color::hex(0xe3effe)
-    };
+    let active_bg = p.accent_soft;
     ui.scroll().w(list_w).max_h(260).children(|ui| {
         ui.column().w_fill().gap(2).children(|ui| {
             for (key, label) in options {
@@ -1414,6 +1489,30 @@ fn result_card(
     let p = theme::palette(ui);
     let accent = ui.theme().accent;
     let danger = ui.theme().danger;
+    let popover_open = ui
+        .local(("result-model-select", s.session_id.as_str()), || {
+            (false, false)
+        })
+        .0
+        || ui
+            .local(("eudic-book-select", s.session_id.as_str()), || {
+                (false, false)
+            })
+            .0;
+    if !popover_open && ui.input().preedit.is_empty() && ui.take_key(cpui::Key::Escape) {
+        if s.pending_lang_switch.take().is_some() {
+        } else if s.editing_reply.is_some() {
+            s.clear_edit();
+        } else if s.suggestion_pressed || !s.suggestions.is_empty() {
+            s.suggestion_pressed = false;
+            s.suggestions.clear();
+            ui.clear_focus();
+        } else if s.notice.take().is_some() {
+        } else {
+            ui.request_close();
+            return false;
+        }
+    }
     let width = ui.available_width();
     let mut search_anchor: Option<cpui::Rect> = None;
     let compact_header = width < 550.
@@ -1434,7 +1533,9 @@ fn result_card(
                 .find(|item| item.id == s.action_id)
                 .map(|item| item.icon.as_str())
                 .unwrap_or(if translate { "languages" } else { "sparkles" });
-            theme::icon_well(ui, super::icons::action(action_icon), PillTone::Accent, 28.);
+            ui.icon(super::icons::action(action_icon))
+                .size(16)
+                .text_color(accent);
             ui.text(&s.action_name)
                 .font_weight(cpui::FontWeight::BOLD)
                 .tooltip(&s.source_text);
@@ -1472,37 +1573,43 @@ fn result_card(
                 .is_some_and(|d| d.mode == "dictionary");
             let has_original = !is_dictionary && !s.source_text.trim().is_empty();
             let search_width = (width * 0.34).clamp(170., 260.);
-            let reserved = if is_dictionary { search_width + 6. } else { 0. }
-                + if translate { 282.0 } else { 218.0 }
-                + if has_original { 64.0 } else { 0.0 };
-            let trigger_w = (width - reserved).clamp(84.0, 180.0);
-            let route_changed =
-                result_model_select(ui, &s.session_id, &mut route, &options, trigger_w, width);
-            let mut lang = s.target_language.unwrap_or(ZhCn);
-            let lang_changed = translate
-                && ui
-                    .select(
-                        &mut lang,
-                        &[
-                            (ZhCn, "中文"),
-                            (EnUs, "英语"),
-                            (JaJp, "日语"),
-                            (KoKr, "韩语"),
-                            (RuRu, "俄语"),
-                            (DeDe, "德语"),
-                            (FrFr, "法语"),
-                        ],
-                    )
-                    .small()
-                    .w(80)
-                    .changed();
-            if route_changed || lang_changed {
-                let target = if lang_changed {
-                    Some(lang)
-                } else {
-                    s.target_language
-                };
-                s.retry(a, sink, route_changed.then_some(route), target);
+            if !is_dictionary {
+                let reserved = if translate { 282.0 } else { 218.0 }
+                    + if has_original { 64.0 } else { 0.0 };
+                let trigger_w = (width - reserved).clamp(84.0, 180.0);
+                let route_changed =
+                    result_model_select(ui, &s.session_id, &mut route, &options, trigger_w, width);
+                let mut lang = s.target_language.unwrap_or(ZhCn);
+                let lang_changed = translate
+                    && ui
+                        .select(
+                            &mut lang,
+                            &[
+                                (ZhCn, "中文"),
+                                (EnUs, "英语"),
+                                (JaJp, "日语"),
+                                (KoKr, "韩语"),
+                                (RuRu, "俄语"),
+                                (DeDe, "德语"),
+                                (FrFr, "法语"),
+                            ],
+                        )
+                        .small()
+                        .w(80)
+                        .changed();
+                if lang_changed && s.transcript.len() > 2 {
+                    s.pending_lang_switch = Some(lang);
+                    if route_changed {
+                        s.retry(a, sink, Some(route), s.target_language);
+                    }
+                } else if route_changed || lang_changed {
+                    let target = if lang_changed {
+                        Some(lang)
+                    } else {
+                        s.target_language
+                    };
+                    s.retry(a, sink, route_changed.then_some(route), target);
+                }
             }
             ui.spacer();
             if is_dictionary {
@@ -1518,6 +1625,7 @@ fn result_card(
                         .text_color(accent)
                 } else {
                     button
+                        .border(1., accent.alpha(0.))
                         .text_color(if s.original_button_hovered {
                             accent
                         } else {
@@ -1550,11 +1658,12 @@ fn result_card(
                         .text_color(accent)
                 })
                 .children(|ui| {
-                    let pin = ui.button("").icon(Pin).icon_only().small();
+                    let label = if s.pinned { "取消置顶" } else { "置顶窗口" };
+                    let pin = ui.button(label).icon(Pin).icon_only().small();
                     if s.pinned {
-                        pin.link().tooltip("取消置顶").clicked()
+                        pin.link().tooltip(label).clicked()
                     } else {
-                        pin.ghost().tooltip("置顶窗口").clicked()
+                        pin.ghost().tooltip(label).clicked()
                     }
                 })
             {
@@ -1578,7 +1687,7 @@ fn result_card(
         .and_then(|d| d.entry.as_ref());
     let min_two_col_width = dictionary_min_two_col_width(ui.font_system(), &ui.theme(), entry);
     if let Some(d) = s.dictionary.as_ref().filter(|_| entry.is_some()) {
-        if s.auto_sized_generation != Some(d.query_generation) {
+        if s.auto_sized_generation.is_none() {
             s.auto_sized_generation = Some(d.query_generation);
             let (win_w, win_h) = ui.window_size();
             let target_w = (min_two_col_width + DICT_OUTER_CHROME).ceil();
@@ -1602,6 +1711,43 @@ fn result_card(
         .when(streaming_at_end, |area| area.stick_to_end())
         .children(|ui| {
             ui.column().w_fill().px(16).py(14).gap(12).children(|ui| {
+                if let Some(next_lang) = s.pending_lang_switch {
+                    let t = ui.theme();
+                    let warning = t.warning;
+                    let mut confirm = false;
+                    let mut cancel = false;
+                    ui.row()
+                        .w_fill()
+                        .pr(8)
+                        .gap(8)
+                        .items_center()
+                        .rounded_md()
+                        .overflow_hidden()
+                        .bg_surface()
+                        .border(1., t.border)
+                        .children(|ui| {
+                            ui.column().w(3).h_fill().bg(warning).children(|_| {});
+                            ui.row()
+                                .w_fill()
+                                .py(8)
+                                .gap(6)
+                                .items_center()
+                                .children(|ui| {
+                                    ui.icon(Warning).size(14).text_color(warning);
+                                    ui.text("切换目标语言将清空当前多轮对话历史")
+                                        .text_sm()
+                                        .w_fill();
+                                    cancel = ui.button("取消").small().ghost().clicked();
+                                    confirm = ui.button("确认切换").small().outline().clicked();
+                                });
+                        });
+                    if cancel {
+                        s.pending_lang_switch = None;
+                    } else if confirm {
+                        s.pending_lang_switch = None;
+                        s.retry(a, sink, None, Some(next_lang));
+                    }
+                }
                 if let Some(d) = s
                     .dictionary
                     .as_ref()
@@ -1614,8 +1760,7 @@ fn result_card(
                         ui.scroll()
                             .w_fill()
                             .max_h(150)
-                            .bg_surface()
-                            .bordered()
+                            .bg(p.header_bg)
                             .rounded_md()
                             .px(10)
                             .py(8)
@@ -1662,21 +1807,59 @@ fn result_card(
                     }
                 }
                 if let Some(err) = &s.error {
-                    ui.column()
+                    let t = ui.theme();
+                    ui.row()
                         .w_fill()
-                        .bg(danger.alpha(0.16))
+                        .pr(8)
+                        .gap(8)
+                        .items_stretch()
                         .rounded_md()
-                        .p(8)
+                        .overflow_hidden()
+                        .bg_surface()
+                        .border(1., t.border)
                         .children(|ui| {
-                            ui.row().w_fill().gap(6).children(|ui| {
-                                ui.icon(Warning);
-                                ui.text(err).w_fill().selectable();
-                            });
-                            ui.row().gap(6).children(|ui| {
-                                retry |= ui.button("重试").small().disabled(running).clicked();
-                                open |= ui.button("打开设置").small().outline().clicked();
+                            ui.column().w(3).h_fill().bg(danger).children(|_| {});
+                            ui.column().w_fill().py(8).gap(6).children(|ui| {
+                                ui.row().w_fill().gap(6).items_center().children(|ui| {
+                                    ui.icon(Warning).size(14).text_color(danger);
+                                    ui.text(err).w_fill().selectable();
+                                });
+                                ui.row().gap(6).children(|ui| {
+                                    retry |= ui.button("重试").small().disabled(running).clicked();
+                                    open |= ui.button("打开设置").small().outline().clicked();
+                                });
                             });
                         });
+                }
+                if let Some(msg) = s.notice.clone() {
+                    let t = ui.theme();
+                    let warning = t.warning;
+                    let mut dismiss = false;
+                    ui.row()
+                        .w_fill()
+                        .pr(6)
+                        .gap(8)
+                        .items_center()
+                        .rounded_md()
+                        .overflow_hidden()
+                        .bg_surface()
+                        .border(1., t.border)
+                        .children(|ui| {
+                            ui.column().w(3).h_fill().bg(warning).children(|_| {});
+                            ui.row()
+                                .w_fill()
+                                .py(6)
+                                .gap(6)
+                                .items_center()
+                                .children(|ui| {
+                                    ui.icon(Warning).size(14).text_color(warning);
+                                    ui.text(&msg).text_sm().w_fill().selectable();
+                                    dismiss = icon(ui, Close, "关闭提示");
+                                });
+                        });
+                    if dismiss {
+                        s.notice = None;
+                    }
                 }
             });
         });
@@ -1706,7 +1889,7 @@ fn result_card(
                     }
                     s.copied_feedback = None;
                 } else {
-                    s.error = Some("无法同步回复，请重试。".into());
+                    s.notice = Some("无法同步回复，请重试。".into());
                 }
             }
         }
@@ -1719,7 +1902,7 @@ fn result_card(
                 ui.request_repaint();
                 ui.request_repaint_after(delay);
             }
-            Err(e) => s.error = Some(e),
+            Err(e) => s.notice = Some(e),
         },
     }
     if retry {
@@ -1793,9 +1976,6 @@ fn result_card(
                             .rounded(6)
                             .hover(|st| st.bg(p.hover_bg))
                             .children_with_response(|ui| {
-                                ui.icon(IconName::Search)
-                                    .size(13)
-                                    .text_color(t.muted_foreground);
                                 ui.text(&x.word).text_sm().font_medium();
                                 if !x.explanation.trim().is_empty() {
                                     ui.text(&x.explanation)
@@ -1850,7 +2030,7 @@ fn composer(
                 s.follow_up_attachments = files;
                 s.invalidate()
             }
-            Err(e) => s.error = Some(e),
+            Err(e) => s.notice = Some(e),
         }
     }
     let mut send = false;
@@ -1885,7 +2065,7 @@ fn composer(
                             .w(100)
                             .truncate()
                             .tooltip(&file.payload.name);
-                        ui.text(format_size(file.size)).muted();
+                        ui.text(format_size(file.size)).muted().tabular_nums(true);
                         if icon(ui, Close, "移除附件") {
                             remove = Some(i);
                         }
@@ -1899,7 +2079,6 @@ fn composer(
     let old = s.follow_up.clone();
     ui.key("follow-up-input", |ui| {
         let t = ui.theme().clone();
-        let p = theme::palette(ui);
         // Consume Enter before the multiline editor handles it, only for this editor.
         let previous = ui.local("composer-response", || None::<cpui::Response>);
         if previous.is_some_and(|response| response.focused())
@@ -1946,25 +2125,22 @@ fn composer(
             .border(1., t.border)
             .hover(|s| s.border(1., t.border_strong))
             .focus_within(|s| s.border(1., t.accent))
-            .shadow_sm()
             .children_with_response(|ui| {
                 ui.column().justify_start().children(|ui| {
-                    if ui
-                        .row()
-                        .size(32, 32)
-                        .center()
-                        .rounded_full()
-                        .hover(|s| s.bg(p.hover_bg))
-                        .active(|s| s.bg(p.active_bg))
-                        .children_with_response(|ui| {
-                            ui.icon(Paperclip)
-                                .size(16)
-                                .text_color(t.foreground.alpha(0.75));
-                        })
-                        .1
-                        .clicked()
-                        && !s.file_dialog_open
-                    {
+                    let mut attach_t = ui.theme();
+                    attach_t.radius = 16.;
+                    attach_t.control_height = 32.;
+                    attach_t.foreground = t.muted_foreground;
+                    let clicked = ui.with_theme(attach_t, |ui| {
+                        ui.button("添加附件")
+                            .icon(Paperclip)
+                            .icon_only()
+                            .ghost()
+                            .w(32)
+                            .tooltip("添加附件")
+                            .clicked()
+                    });
+                    if clicked && !s.file_dialog_open {
                         s.file_dialog_open = true;
                         s.was_focused = false;
                         s.pointer_seen = false;
@@ -1987,36 +2163,54 @@ fn composer(
                                 .unframed()
                                 .w_fill()
                                 .h(input_h)
-                                .placeholder("继续追问或输入新指令...")
+                                .placeholder("继续追问或输入新指令…")
                                 .response()
                         })
                     });
                 let can_send = !running
+                    && s.editing_reply.is_none()
                     && (!s.follow_up.trim().is_empty() || !s.follow_up_attachments.is_empty());
                 ui.column().justify_end().children(|ui| {
-                    let button = ui.row().size(32, 32).center().rounded_full();
-                    let button = if running || can_send {
-                        button
-                            .bg(t.accent)
-                            .hover(|s| s.bg(t.accent_hover))
-                            .active(|s| s.bg(t.accent_active))
+                    let enabled = running || can_send;
+                    let mut btn_t = ui.theme();
+                    btn_t.radius = 16.;
+                    btn_t.control_height = 32.;
+                    btn_t.foreground = if enabled {
+                        t.accent_foreground
                     } else {
-                        button.bg(t.accent.alpha(0.45))
+                        t.muted_foreground
                     };
-                    let clicked = button
-                        .children_with_response(|ui| {
+                    let clicked = ui.with_theme(btn_t, |ui| {
+                        let bg = if enabled { t.accent } else { t.muted };
+                        let hover = if enabled { t.accent_hover } else { t.muted };
+                        let row = ui
+                            .row()
+                            .size(32, 32)
+                            .center()
+                            .rounded_full()
+                            .bg(bg)
+                            .when(enabled, |r| r.hover(|s| s.bg(hover)));
+                        row.children(|ui| {
                             if running {
-                                ui.column()
-                                    .size(10, 10)
-                                    .rounded(2.5)
-                                    .bg(t.accent_foreground)
-                                    .children(|_| {});
+                                ui.button("停止生成")
+                                    .icon(Stop)
+                                    .icon_only()
+                                    .ghost()
+                                    .w(32)
+                                    .tooltip("停止生成")
+                                    .clicked()
                             } else {
-                                ui.icon(Send).size(15).text_color(t.accent_foreground);
+                                ui.button("发送")
+                                    .icon(Send)
+                                    .icon_only()
+                                    .ghost()
+                                    .w(32)
+                                    .disabled(!can_send)
+                                    .tooltip("发送")
+                                    .clicked()
                             }
                         })
-                        .1
-                        .clicked();
+                    });
                     if clicked {
                         if running {
                             stop = true;

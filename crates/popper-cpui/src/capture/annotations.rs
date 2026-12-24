@@ -241,14 +241,15 @@ pub fn constrained_end(
 pub fn is_text_submit_shortcut(i: &cpui::Input) -> bool {
     i.preedit.is_empty()
         && if i.shortcuts.is_empty() {
-            i.command && !cfg!(target_os = "macos") && !i.shift && i.keys.contains(&Key::Enter)
+            i.command && !i.shift && i.keys.contains(&Key::Enter)
         } else {
             i.shortcuts.iter().any(|k| {
-                k.key == cpui::KeyCode::Named(Key::Enter)
-                    && k.mods.ctrl
-                    && !k.mods.alt
-                    && !k.mods.cmd
-                    && !k.mods.shift
+                let cmd = if cfg!(target_os = "macos") {
+                    k.mods.cmd && !k.mods.ctrl
+                } else {
+                    k.mods.ctrl && !k.mods.cmd
+                };
+                k.key == cpui::KeyCode::Named(Key::Enter) && cmd && !k.mods.alt && !k.mods.shift
             })
         }
 }

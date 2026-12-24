@@ -1,5 +1,5 @@
 use super::toolbar::{error_bar, notice};
-use crate::theme::{self, PillTone};
+use crate::theme;
 use crate::{
     app::PopperApp,
     attachments::{SelectedAttachment, format_size, read_attachments_from_paths},
@@ -33,56 +33,47 @@ impl QuickAskState {
         });
         let mut remove = None;
         let p = theme::palette(ui);
-        let mut remove_theme = ui.theme();
-        remove_theme.accent = remove_theme.muted_foreground;
-        remove_theme.accent_hover = remove_theme.danger;
         ui.scroll().w_fill().h(68).children(|ui| {
             ui.flow().w_fill().gap(6).children(|ui| {
                 for a in &self.attachments {
                     ui.row()
-                        .bg(p.card_bg)
-                        .hover(|s| s.border(1., p.accent_border).bg(p.hover_bg))
-                        .bordered()
+                        .bg(p.header_bg)
+                        .hover(|s| s.bg(p.hover_bg))
                         .rounded_md()
                         .px(6)
                         .py(3)
                         .gap(5)
+                        .items_center()
                         .children(|ui| {
                             if let Some(bitmap) = &a.preview {
                                 ui.image(bitmap).w(20).h(20);
                             } else {
-                                theme::icon_well(
-                                    ui,
-                                    if a.payload.kind == "image" {
-                                        IconName::Image
-                                    } else {
-                                        IconName::FileText
-                                    },
-                                    PillTone::Accent,
-                                    24.,
-                                );
+                                let muted = ui.theme().muted_foreground;
+                                ui.icon(if a.payload.kind == "image" {
+                                    IconName::Image
+                                } else {
+                                    IconName::FileText
+                                })
+                                .size(16)
+                                .text_color(muted);
                             }
                             ui.text(&a.payload.name)
                                 .text_sm()
                                 .w(120)
                                 .truncate()
                                 .tooltip(&a.payload.name);
-                            ui.text(format_size(a.size)).text_sm().muted();
+                            ui.text(format_size(a.size))
+                                .text_sm()
+                                .muted()
+                                .tabular_nums(true);
                             if ui
-                                .row()
-                                .rounded_sm()
-                                .hover(|s| s.bg(remove_theme.danger.alpha(0.14)))
-                                .children(|ui| {
-                                    ui.with_theme(remove_theme, |ui| {
-                                        ui.button("移除附件")
-                                            .small()
-                                            .icon_only()
-                                            .link()
-                                            .icon(IconName::Close)
-                                            .tooltip("移除附件")
-                                            .clicked()
-                                    })
-                                })
+                                .button("移除附件")
+                                .small()
+                                .icon_only()
+                                .ghost()
+                                .icon(IconName::Close)
+                                .tooltip("移除附件")
+                                .clicked()
                             {
                                 remove = Some(a.id.clone());
                             }
@@ -156,36 +147,23 @@ pub fn show(ui: &mut Ui<'_>, app: &mut PopperApp) {
                 ui.row().w_fill().gap(8).drag_window().children(|ui| {
                     theme::popper_icon(ui, 22.);
                     ui.text("问 AI").font_semibold();
-                    theme::pill(ui, "快捷提问", PillTone::Accent);
                     ui.spacer();
                     settings = ui
-                        .row()
-                        .rounded_sm()
-                        .hover(|s| s.bg(p.hover_bg))
-                        .active(|s| s.bg(p.active_bg))
-                        .children(|ui| {
-                            ui.button("设置")
-                                .small()
-                                .icon_only()
-                                .ghost()
-                                .icon(IconName::Settings)
-                                .tooltip("设置")
-                                .clicked()
-                        });
+                        .button("设置")
+                        .small()
+                        .icon_only()
+                        .ghost()
+                        .icon(IconName::Settings)
+                        .tooltip("设置")
+                        .clicked();
                     close |= ui
-                        .row()
-                        .rounded_sm()
-                        .hover(|s| s.bg(p.hover_bg))
-                        .active(|s| s.bg(p.active_bg))
-                        .children(|ui| {
-                            ui.button("关闭")
-                                .small()
-                                .icon_only()
-                                .ghost()
-                                .icon(IconName::Close)
-                                .tooltip("关闭")
-                                .clicked()
-                        });
+                        .button("关闭")
+                        .small()
+                        .icon_only()
+                        .ghost()
+                        .icon(IconName::Close)
+                        .tooltip("关闭")
+                        .clicked();
                 });
 
                 if !state.attachments.is_empty() {
@@ -213,7 +191,7 @@ pub fn show(ui: &mut Ui<'_>, app: &mut PopperApp) {
                     });
                 theme::focus_input(ui, &frame, &input);
                 if let Some(e) = &state.error {
-                    settings |= error_bar(ui, e, "去设置", 32);
+                    settings |= error_bar(ui, e, "打开设置", 32);
                 }
                 let enabled = !state.question.trim().is_empty() || !state.attachments.is_empty();
                 ui.row().w_fill().gap(8).children(|ui| {

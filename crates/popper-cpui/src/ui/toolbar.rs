@@ -116,16 +116,21 @@ pub(crate) fn notice(e: &str) -> Option<String> {
 }
 pub(super) fn error_bar(ui: &mut Ui<'_>, error: &str, label: &str, height: i32) -> bool {
     let mut settings = false;
-    let danger = ui.theme().danger;
+    let t = ui.theme();
+    let danger = t.danger;
     ui.row()
         .w_fill()
         .h(height)
-        .px(8)
-        .gap(6)
+        .pr(8)
+        .gap(8)
+        .items_center()
         .rounded_md()
-        .bg(danger.alpha(0.14))
+        .overflow_hidden()
+        .bg_surface()
+        .border(1., t.border)
         .children(|ui| {
-            ui.icon(IconName::Warning);
+            ui.column().w(3).h_fill().bg(danger).children(|_| {});
+            ui.icon(IconName::Warning).text_color(danger);
             ui.text(error).text_sm().w_fill().truncate().tooltip(error);
             if notice(error).is_some() {
                 settings = ui.button(label).small().ghost().clicked();
@@ -168,21 +173,13 @@ pub fn show(ui: &mut Ui<'_>, app: &mut PopperApp) {
                                 .text_sm()
                                 .w_fill()
                                 .truncate();
-                            let close_hover =
-                                t.foreground.alpha(if t.is_dark() { 0.14 } else { 0.10 });
                             close = ui
-                                .row()
-                                .size(24, 24)
-                                .center()
-                                .rounded_sm()
-                                .hover(|s| s.bg(close_hover))
-                                .active(|s| s.bg(colors.active_bg))
-                                .children_with_response(|ui| {
-                                    ui.icon(IconName::Close)
-                                        .size(14)
-                                        .text_color(t.muted_foreground);
-                                })
-                                .1
+                                .button("关闭")
+                                .icon(IconName::Close)
+                                .icon_only()
+                                .small()
+                                .ghost()
+                                .tooltip("关闭")
                                 .clicked();
                         });
                     ui.separator();
@@ -207,7 +204,7 @@ pub fn show(ui: &mut Ui<'_>, app: &mut PopperApp) {
                                         .w_fill()
                                         .response()
                                 });
-                                submit = input.submitted();
+                                submit = ui.input().preedit.is_empty() && input.submitted();
                                 submit |= ui
                                     .button("发送")
                                     .primary()
@@ -244,7 +241,7 @@ pub fn show(ui: &mut Ui<'_>, app: &mut PopperApp) {
                         .active(|s| s.bg(colors.active_bg))
                         .children_with_response(|ui| {
                             theme::popper_icon(ui, 18.);
-                            ui.text("Ask AI").font_medium().truncate();
+                            ui.text("问 AI").font_medium().truncate();
                         });
                     if ask.clicked() {
                         state.ask_expanded = true;
@@ -268,8 +265,12 @@ pub fn show(ui: &mut Ui<'_>, app: &mut PopperApp) {
                             .hover(|s| s.bg(colors.hover_bg))
                             .active(|s| s.bg(colors.active_bg))
                             .children_with_response(|ui| {
-                                ui.icon(icons::action(&a.icon)).text_color(t.accent);
-                                ui.text(label(&a.name)).text_sm().truncate();
+                                ui.icon(icons::action(&a.icon))
+                                    .text_color(t.muted_foreground);
+                                ui.text(label(&a.name))
+                                    .text_sm()
+                                    .truncate()
+                                    .tooltip(&a.name);
                             });
                         if resp.clicked() {
                             action = Some(a.id.clone());

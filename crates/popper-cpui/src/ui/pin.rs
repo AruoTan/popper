@@ -20,9 +20,17 @@ fn output(pin: &mut Pin) -> Result<std::borrow::Cow<'_, image::RgbaImage>, Strin
     }
 }
 
-fn feedback(pin: &mut Pin, result: Result<(), String>, label: &'static str) {
+fn feedback(
+    pin: &mut Pin,
+    result: Result<(), String>,
+    label: impl Into<std::borrow::Cow<'static, str>>,
+) {
     pin.error = result.err();
-    pin.interaction.notice = pin.error.is_none().then(|| (label, Instant::now()));
+    pin.interaction.notice = pin.error.is_none().then(|| (label.into(), Instant::now()));
+}
+
+fn hud_notice(pin: &mut Pin, label: String) {
+    pin.interaction.notice = Some((std::borrow::Cow::Owned(label), Instant::now()));
 }
 
 pub(super) fn copy(ui: &Ui<'_>, pin: &mut Pin) {
@@ -53,8 +61,8 @@ pub(super) fn commands(ui: &mut Ui, pin: &mut Pin, toolbar: bool) {
         feedback(pin, result, "已保存");
         ui.waker().wake();
     }
-    if toolbar && pin.color_picker_open {
-        if ui.take_key(Key::Escape) {
+    if pin.color_picker_open {
+        if ui.input().preedit.is_empty() && ui.take_key(Key::Escape) {
             pin.color_picker_open = false;
         }
         return;
@@ -63,12 +71,23 @@ pub(super) fn commands(ui: &mut Ui, pin: &mut Pin, toolbar: bool) {
         && pin.interaction.draft.is_none()
         && pin.interaction.object_drag.is_none();
     let destroy = pin.interaction.text.is_none()
+        && ui.input().preedit.is_empty()
         && (ui.shortcut_pressed(Shortcut::new(Key::Escape).shift())
             || ui.shortcut_pressed(Shortcut::command('w').shift()));
     if destroy {
         ui.take_key(Key::Escape);
-        pin.interaction.destroy = true;
-        pin.interaction.closing = true;
+        let now = Instant::now();
+        let confirmed = ui.local_mut("pin-shortcut-destroy-at", || None::<Instant>, |at| {
+            let hit = at.is_some_and(|prev| now.duration_since(prev) <= Duration::from_secs(3));
+            *at = if hit { None } else { Some(now) };
+            hit
+        });
+        if confirmed {
+            pin.interaction.destroy = true;
+            pin.interaction.closing = true;
+        } else {
+            hud_notice(pin, "再按一次彻底销毁贴图".into());
+        }
         ui.request_repaint();
     } else if pin.interaction.text.is_none() && ui.shortcut_pressed(Shortcut::command('w')) {
         pin.interaction.destroy = false;
@@ -79,11 +98,14 @@ pub(super) fn commands(ui: &mut Ui, pin: &mut Pin, toolbar: bool) {
         ui.request_repaint();
     } else if can_export && ui.shortcut_pressed(Shortcut::command('s')) {
         save(ui);
-    } else if ui.take_key(Key::Escape) {
-        if pin.interaction.menu.take().is_none() && pin.interaction.text.take().is_none() {
-            if toolbar {
+    } else if ui.input().preedit.is_empty() && ui.take_key(Key::Escape) {
+        if pin.interaction.menu.take().is_some() {
+            ui.local_mut("pin-confirm-destroy", || false, |c| *c = false);
+        } else if pin.interaction.text.take().is_none() && pin.selected_annotation.take().is_none()
+        {
+            if pin.toolbar_visible {
                 pin.hide_toolbar();
-            } else {
+            } else if !toolbar {
                 pin.interaction.destroy = false;
                 pin.interaction.closing = true;
             }
@@ -102,10 +124,13 @@ pub(super) fn commands(ui: &mut Ui, pin: &mut Pin, toolbar: bool) {
             pin.annotations.delete_by_id(&id);
             pin.interaction.last_click = None;
         }
-        if ui.take_key(Key::Undo) {
+        if ui.take_key(Key::Undo) || ui.shortcut_pressed(Shortcut::command('z')) {
             history(pin, false)
         }
-        if ui.take_key(Key::Redo) || ui.shortcut_pressed(Shortcut::command('y')) {
+        if ui.take_key(Key::Redo)
+            || ui.shortcut_pressed(Shortcut::command('y'))
+            || ui.shortcut_pressed(Shortcut::command('z').shift())
+        {
             history(pin, true)
         }
     }
@@ -213,9 +238,7 @@ fn menu_item(
             if active {
                 ui.icon(IconName::Check).size(13).text_color(accent);
             } else if show_shortcut && let Some(keys) = shortcut {
-                ui.text(keys)
-                    .text_size(10.5)
-                    .text_color(Color::hex(0x8b93a1));
+                ui.text(keys).text_size(12).text_color(Color::hex(0x525866));
             }
         });
     if response.hovered() {
@@ -229,7 +252,7 @@ fn menu(ui: &mut Ui, pin: &mut Pin, (x, y): (f32, f32), w: f32, h: f32) {
     let max_w = (w - 2. * margin).max(1.);
     let max_h = (h - 2. * margin).max(1.);
     let mw = 204_f32.min(max_w);
-    let mh = 236_f32.min(max_h);
+    let mh = 232_f32.min(max_h);
     let r = Rect::new(
         x.clamp(margin, (w - mw - margin).max(margin)),
         y.clamp(margin, (h - mh - margin).max(margin)),
@@ -242,9 +265,11 @@ fn menu(ui: &mut Ui, pin: &mut Pin, (x, y): (f32, f32), w: f32, h: f32) {
             .pointer
             .is_some_and(|(px, py)| !r.contains(px, py))
     {
+        ui.local_mut("pin-confirm-destroy", || false, |c| *c = false);
         pin.interaction.menu = None;
         return;
     }
+    let confirming_destroy = ui.local("pin-confirm-destroy", || false);
     let show_shortcut = mw >= 176.;
     let (sc_copy, sc_save, sc_close, sc_destroy) = if cfg!(target_os = "macos") {
         ("⌘C", "⌘S", "⌘W", "⇧Esc")
@@ -260,7 +285,7 @@ fn menu(ui: &mut Ui, pin: &mut Pin, (x, y): (f32, f32), w: f32, h: f32) {
             .border(1, Color::hex(0x111827).alpha(0.11))
             .rounded(10)
             .shadow_lg()
-            .p(5)
+            .p(4)
             .children(|ui| {
                 ui.scroll().w_fill().h_fill().children(|ui| {
                     ui.column().gap(1).w_fill().children(|ui| {
@@ -327,8 +352,16 @@ fn menu(ui: &mut Ui, pin: &mut Pin, (x, y): (f32, f32), w: f32, h: f32) {
                         let destroy = menu_item(
                             ui,
                             IconName::Trash,
-                            "彻底销毁",
-                            Some(sc_destroy),
+                            if confirming_destroy {
+                                "确认彻底销毁？"
+                            } else {
+                                "彻底销毁"
+                            },
+                            if confirming_destroy {
+                                None
+                            } else {
+                                Some(sc_destroy)
+                            },
                             None,
                             true,
                             show_shortcut,
@@ -348,9 +381,18 @@ fn menu(ui: &mut Ui, pin: &mut Pin, (x, y): (f32, f32), w: f32, h: f32) {
                         } else if top {
                             pin.always_on_top = !pin.always_on_top;
                             ui.set_always_on_top(pin.always_on_top)
-                        } else if close || destroy {
-                            pin.interaction.destroy = destroy;
+                        } else if close {
+                            pin.interaction.destroy = false;
                             pin.interaction.closing = true;
+                        } else if destroy {
+                            if confirming_destroy {
+                                pin.interaction.destroy = true;
+                                pin.interaction.closing = true;
+                            } else {
+                                ui.local_mut("pin-confirm-destroy", || false, |c| *c = true);
+                                done = false;
+                                ui.request_repaint();
+                            }
                         } else {
                             done = false;
                         }
@@ -359,6 +401,7 @@ fn menu(ui: &mut Ui, pin: &mut Pin, (x, y): (f32, f32), w: f32, h: f32) {
             });
     });
     if done {
+        ui.local_mut("pin-confirm-destroy", || false, |c| *c = false);
         pin.interaction.menu = None;
         ui.request_repaint()
     }
@@ -407,10 +450,12 @@ fn interact(ui: &mut Ui, pin: &mut Pin, scale: f32, image: Rect) {
         pin.interaction.draft = None;
         pin.interaction.object_drag = None;
         if input.secondary && pin.interaction.text.is_none() {
+            let pointer = input.pointer;
+            ui.local_mut("pin-confirm-destroy", || false, |c| *c = false);
             pin.interaction.menu = if pin.interaction.menu.is_some() {
                 None
             } else {
-                input.pointer
+                pointer
             };
         }
         return;
@@ -427,6 +472,7 @@ fn interact(ui: &mut Ui, pin: &mut Pin, scale: f32, image: Rect) {
         pin.interaction.last_click = None;
         pin.opacity = 1.;
         apply_zoom(ui, pin, 1., center, image);
+        hud_notice(pin, "100% · 不透明度 100%".into());
         return;
     }
     if pin.interaction.moving.is_none()
@@ -437,6 +483,10 @@ fn interact(ui: &mut Ui, pin: &mut Pin, scale: f32, image: Rect) {
             pin.opacity = ((pin.opacity - input.scroll.signum() as f64 * 0.1).clamp(0.1, 1.) * 10.)
                 .round()
                 / 10.;
+            hud_notice(
+                pin,
+                format!("不透明度 {}%", (pin.opacity * 100.).round() as i32),
+            );
             ui.request_repaint();
             return;
         }
@@ -448,6 +498,7 @@ fn interact(ui: &mut Ui, pin: &mut Pin, scale: f32, image: Rect) {
         };
         if let Some(zoom) = zoom {
             apply_zoom(ui, pin, zoom, center, image);
+            hud_notice(pin, format!("{}%", (pin.zoom * 100.).round() as i32));
             return;
         }
         if input.scroll != 0. {
@@ -457,6 +508,7 @@ fn interact(ui: &mut Ui, pin: &mut Pin, scale: f32, image: Rect) {
             {
                 pin.line_width =
                     (pin.line_width as i32 - input.scroll.signum() as i32).clamp(1, 32) as u8;
+                hud_notice(pin, format!("线宽 {}px", pin.line_width));
                 ui.request_repaint();
                 return;
             }
@@ -465,9 +517,45 @@ fn interact(ui: &mut Ui, pin: &mut Pin, scale: f32, image: Rect) {
             });
             let factor = if input.scroll < 0. { 1.1 } else { 1. / 1.1 };
             apply_zoom(ui, pin, pin.zoom * factor, anchor, image);
+            hud_notice(pin, format!("{}%", (pin.zoom * 100.).round() as i32));
             return;
         }
     }
+    if pin.interaction.menu.is_none()
+        && pin.interaction.text.is_none()
+        && let Some((px, py)) = input.pointer
+        && image.contains(px, py)
+    {
+        let tool = if editing {
+            &pin.tool
+        } else {
+            &CaptureTool::Select
+        };
+        let cursor = if pin.interaction.moving.is_some() {
+            CursorIcon::Grabbing
+        } else if pin.interaction.object_drag.is_some() {
+            CursorIcon::Move
+        } else if pin.interaction.draft.is_some() {
+            CursorIcon::Crosshair
+        } else {
+            match tool {
+                CaptureTool::Select => {
+                    if editing
+                        && hit_annotation(&pin.annotations.items, scale, px - image.x, py - image.y)
+                            .is_some()
+                    {
+                        CursorIcon::Move
+                    } else {
+                        CursorIcon::Grab
+                    }
+                }
+                CaptureTool::Text => CursorIcon::Text,
+                _ => CursorIcon::Crosshair,
+            }
+        };
+        ui.set_cursor(cursor);
+    }
+    let input = ui.input();
     if let Some((sx, sy, moved, native_anchor)) = pin.interaction.moving.clone() {
         if !moved {
             if !input.down || input.released {
@@ -538,7 +626,7 @@ fn interact(ui: &mut Ui, pin: &mut Pin, scale: f32, image: Rect) {
             if let Some(text) = hit.filter(|hit| matches!(hit.tool, AnnotationTool::Text)) {
                 pin.selected_annotation = Some(text.id.clone());
                 pin.interaction.text = Some(TextDraft::edit(text));
-            } else if tool == Select {
+            } else if tool == Select && !editing {
                 pin.interaction.destroy = false;
                 pin.interaction.closing = true;
             }
@@ -679,7 +767,7 @@ pub fn show(ui: &mut Ui, pin: &mut Pin) {
     if !pin.toolbar_visible || !pin.annotations_visible {
         pin.color_picker_open = false;
     }
-    let progress = (pin.created_at.elapsed().as_secs_f32() / 0.28).min(1.);
+    let progress = (pin.created_at.elapsed().as_secs_f32() / 0.20).min(1.);
     let fade = (1. - (1. - progress).powi(3)) * pin.opacity as f32;
     if progress < 1. {
         ui.request_repaint_after(Duration::from_millis(16));
@@ -738,33 +826,57 @@ pub fn show(ui: &mut Ui, pin: &mut Pin) {
                         .children(|_| {});
                 }
             });
-        if let Some(message) = pin.error.as_deref().or_else(|| {
-            pin.interaction
-                .notice
-                .filter(|(_, t)| t.elapsed() < Duration::from_secs(2))
-                .map(|(msg, _)| msg)
-        }) {
-            if pin.error.is_some() {
-                ui.row()
-                    .offset(pad, pad)
-                    .p(8)
-                    .bg(Color::hex(0x7f2833).alpha(0.92))
-                    .children(|ui| {
-                        ui.text(message)
-                            .text_size(12)
-                            .text_color(Color::hex(0xffffff));
-                    });
-            } else {
+        if let Some(err) = pin.error.as_deref() {
+            let mut dismiss = false;
+            ui.with_theme(cpui::Theme::dark(), |ui| {
                 ui.row()
                     .offset(pad + 6., pad + 6.)
-                    .p(5)
+                    .max_w((img_w - 12.).max(80.))
+                    .px(8)
+                    .py(6)
+                    .gap(6)
+                    .items_center()
                     .rounded(6)
-                    .bg_surface()
+                    .bg(Color::hex(0x7f2833).alpha(0.95))
                     .children(|ui| {
-                        ui.text(message);
+                        ui.text(err)
+                            .w_fill()
+                            .text_size(12)
+                            .text_color(Color::hex(0xffffff));
+                        dismiss = ui
+                            .button("关闭错误提示")
+                            .icon(IconName::Close)
+                            .icon_only()
+                            .ghost()
+                            .small()
+                            .tooltip("关闭")
+                            .clicked();
                     });
-                ui.request_repaint_after(Duration::from_secs(2))
+            });
+            if dismiss {
+                pin.error = None;
             }
+        } else if let Some((message, at)) = pin
+            .interaction
+            .notice
+            .as_ref()
+            .filter(|(_, t)| t.elapsed() < Duration::from_secs(2))
+        {
+            ui.row()
+                .offset(pad + 6., pad + 6.)
+                .px(8)
+                .py(4)
+                .rounded(6)
+                .bg(Color::hex(0x17191d).alpha(0.90))
+                .border(1, Color::hex(0xffffff).alpha(0.14))
+                .children(|ui| {
+                    ui.text(message.as_ref())
+                        .text_size(12)
+                        .tabular_nums(true)
+                        .text_color(Color::hex(0xf8fafc));
+                });
+            let remaining = Duration::from_secs(2).saturating_sub(at.elapsed());
+            ui.request_repaint_after(remaining);
         }
         editor(ui, pin, img_w, img_h, scale, already_open);
         if let Some(pos) = pin.interaction.menu {

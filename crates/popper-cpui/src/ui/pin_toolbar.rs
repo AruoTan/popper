@@ -9,7 +9,8 @@ use popper_core::capture::{
     pins::toolbar::{Placement, WIDTH},
 };
 
-const HEIGHT: f32 = 37.;
+const HEIGHT: f32 = 40.;
+const PALETTE_GAP: f32 = 4.;
 const TOOLTIP_PAD: f32 = 34.;
 pub fn options(a: &Pin) -> Options {
     let image = a.logical_bounds();
@@ -59,7 +60,7 @@ pub fn show(ui: &mut Ui, a: &mut Pin) {
     }
     let selected = visible && a.selected_annotation.is_some();
     let bar_h = if a.color_picker_open {
-        2. * HEIGHT
+        2. * HEIGHT + PALETTE_GAP
     } else {
         HEIGHT
     };
@@ -134,9 +135,9 @@ pub fn show(ui: &mut Ui, a: &mut Pin) {
         ui.set_window_position(x, win_y);
     }
 
-    // Reserve padding and divider, then fit 13 icons and four compact controls.
-    let icons = 13.;
-    let mut theme = capture_bar::theme();
+    // Reserve padding and divider, then fit 14 icons (including fixed Eye/EyeOff slot) and four compact controls.
+    let icons = 14.;
+    let mut theme = capture_bar::theme(&ui.theme());
     let available = width - 13.;
     let step = ((available - 4. * 27.) / icons).max(available / (icons + 4.));
     theme.control_height = step - 2.;
@@ -193,16 +194,31 @@ pub fn show(ui: &mut Ui, a: &mut Pin) {
                     ui.request_repaint();
                 }
                 capture_bar::divider(ui);
-                let mut action =
-                    |icon, name| tool_button(ui, Some(icon), name, false, busy, None, None);
-                let copying = action(I::Copy, "复制图像");
-                let saving = action(I::Download, "另存图像");
-                let close = action(I::Close, "隐藏工具条");
-                if copying {
-                    copy(ui, a)
+                if tool_button(
+                    ui,
+                    Some(if visible { I::Eye } else { I::EyeOff }),
+                    if visible {
+                        "隐藏标注"
+                    } else {
+                        "显示标注（当前已隐藏）"
+                    },
+                    !visible,
+                    false,
+                    None,
+                    None,
+                ) {
+                    a.toggle_annotations_visible();
+                    ui.request_repaint();
                 }
+                let saving =
+                    tool_button(ui, Some(I::Download), "另存图像…", false, busy, None, None);
+                let copying = capture_bar::primary_tool_button(ui, I::Copy, "复制图像", busy);
+                let close = tool_button(ui, Some(I::Close), "隐藏工具条", false, busy, None, None);
                 if saving {
                     save(ui)
+                }
+                if copying {
+                    copy(ui, a)
                 }
                 if close {
                     a.hide_toolbar();
@@ -210,15 +226,19 @@ pub fn show(ui: &mut Ui, a: &mut Pin) {
             });
         });
         if a.color_picker_open && bar_h > HEIGHT {
-            let mut theme = capture_bar::theme();
+            let mut theme = capture_bar::theme(&ui.theme());
             theme.control_height = theme.control_height.min((width - 102.) / 9.);
             ui.with_theme(theme, |ui| {
-                capture_bar::surface(ui, Rect::new(0., bar_y + HEIGHT, width, HEIGHT), |ui| {
-                    if capture_bar::palette_contents(ui, &mut a.color, &mut a.color_hex_draft) {
-                        a.color_picker_open = false;
-                        ui.request_repaint();
-                    }
-                });
+                capture_bar::surface(
+                    ui,
+                    Rect::new(0., bar_y + HEIGHT + PALETTE_GAP, width, HEIGHT),
+                    |ui| {
+                        if capture_bar::palette_contents(ui, &mut a.color, &mut a.color_hex_draft) {
+                            a.color_picker_open = false;
+                            ui.request_repaint();
+                        }
+                    },
+                );
             });
         }
     });

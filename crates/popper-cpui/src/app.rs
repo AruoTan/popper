@@ -1037,9 +1037,16 @@ impl App for PopperApp {
         self.theme = Some(ui.theme());
         let w = ui.window();
         if w == window_toolbar() {
-            if ui.take_key(cpui::Key::Escape) {
-                ui.request_close();
-                return;
+            if ui.input().preedit.is_empty() && ui.take_key(cpui::Key::Escape) {
+                if self.toolbar.ask_expanded {
+                    self.toolbar.ask_expanded = false;
+                    self.toolbar.measured_size = None;
+                    self.toolbar.error = None;
+                    ui.request_repaint();
+                } else {
+                    ui.request_close();
+                    return;
+                }
             }
             if self.toolbar.selection.is_none() {
                 return;
@@ -1120,21 +1127,35 @@ fn update_result_window(
     settings: &PublicSettings,
 ) -> Option<WindowSize> {
     let now = Instant::now();
-    let suppress_dismiss = s.pinned || s.file_dialog_open;
+    let suppress_dismiss = s.pinned
+        || s.file_dialog_open
+        || s.editing_reply.is_some()
+        || !s.follow_up.trim().is_empty()
+        || !s.follow_up_attachments.is_empty()
+        || !ui.input().preedit.is_empty();
     if suppress_dismiss || settings.result.dismiss_mode != ResultDismissMode::PointerLeave {
         s.pointer_seen = false;
         s.pointer_left_at = None;
     }
     if suppress_dismiss || settings.result.dismiss_mode != ResultDismissMode::Blur {
         s.was_focused = false;
+        s.blur_at = None;
     }
     if !suppress_dismiss {
         match settings.result.dismiss_mode {
             ResultDismissMode::Blur => {
                 if ui.window_focused() {
                     s.was_focused = true;
+                    s.blur_at = None;
                 } else if s.was_focused {
-                    ui.request_close();
+                    let blurred = s.blur_at.get_or_insert(now);
+                    let remaining =
+                        Duration::from_millis(200).saturating_sub(now.duration_since(*blurred));
+                    if remaining.is_zero() {
+                        ui.request_close();
+                    } else {
+                        ui.request_repaint_after(remaining);
+                    }
                 }
             }
             ResultDismissMode::PointerLeave => {

@@ -33,8 +33,7 @@ enum Action {
     Cancel,
 }
 
-fn viewport(ui: &mut Ui, w: f32, h: f32, target_y: f32, target_h: f32) {
-    let color = Color::hex(0x48cb85);
+fn viewport(ui: &mut Ui, w: f32, h: f32, target_y: f32, target_h: f32, color: Color) {
     let target_h = target_h.max(4.).min(h);
     let target_y = target_y.clamp(0., h - target_h);
     let now = Instant::now();
@@ -159,6 +158,7 @@ fn controls(ui: &mut Ui, active: &ActiveCapture, state: &ScrollSessionState) -> 
             ui.stack()
                 .offset(left, panel.y + panel.h - height)
                 .size(width, height)
+                .rounded(4)
                 .bg(Color::hex(0xffffff))
                 .shadow(8, 2, Color::hex(0x000000).alpha(0.40))
                 .children(|ui| {
@@ -169,15 +169,43 @@ fn controls(ui: &mut Ui, active: &ActiveCapture, state: &ScrollSessionState) -> 
                         height,
                         progress.viewport.y as f32 * fit,
                         progress.viewport.height as f32 * fit,
+                        border_color,
                     );
                 });
+            ui.row()
+                .offset(left, (panel.y + panel.h - height - 26.).max(4.))
+                .px(7)
+                .py(3)
+                .rounded(4)
+                .bg(Color::hex(0x171b25).alpha(0.92))
+                .children(|ui| {
+                    ui.text(format!("{} × {} px", progress.width, progress.height))
+                        .text_size(12)
+                        .tabular_nums(true)
+                        .text_color(Color::hex(0xf4f6fa));
+                });
         }
-        let message = active.error.as_deref().or(match progress.status {
-            ScrollStatus::Unmatched if unmatched => Some("滚回已截取的位置后继续"),
-            ScrollStatus::Limit if !state.stopped => Some("已达到长图容量上限，请输出图片"),
-            _ => None,
-        });
-        if let Some(message) = message {
+        let message = if let Some(err) = active.error.as_deref() {
+            let tone = if err.starts_with("采集已停止") {
+                (Color::hex(0x1e293b), Color::hex(0xe2e8f0))
+            } else {
+                (Color::hex(0x742732), Color::hex(0xfff0f0))
+            };
+            Some((err, tone))
+        } else {
+            match progress.status {
+                ScrollStatus::Unmatched if unmatched => Some((
+                    "滚回已截取的位置后继续",
+                    (Color::hex(0x5c4314), Color::hex(0xfde68a)),
+                )),
+                ScrollStatus::Limit if !state.stopped => Some((
+                    "已达到长图容量上限，请输出图片",
+                    (Color::hex(0x5c4314), Color::hex(0xfde68a)),
+                )),
+                _ => None,
+            }
+        };
+        if let Some((message, (bg, fg))) = message {
             ui.column()
                 .offset(panel.x, panel.y)
                 .size(panel.w, panel.h)
@@ -186,16 +214,15 @@ fn controls(ui: &mut Ui, active: &ActiveCapture, state: &ScrollSessionState) -> 
                     ui.column()
                         .w_fill()
                         .p(8)
-                        .bg(Color::hex(0x742732).alpha(0.96))
+                        .rounded(6)
+                        .bg(bg.alpha(0.96))
                         .children(|ui| {
-                            ui.text(message)
-                                .text_size(12)
-                                .text_color(Color::hex(0xfff0f0));
+                            ui.text(message).text_size(12).text_color(fg);
                         });
                 });
         }
-        if state.stitcher.is_some() && progress.status != ScrollStatus::Limit {
-            ui.row().offset(panel.x, panel.y).children(|ui| {
+        if active.demo && state.stitcher.is_some() && progress.status != ScrollStatus::Limit {
+            ui.row().offset(12., 12.).children(|ui| {
                 if ui.button("模拟滚动帧").small().clicked() {
                     action = Some(Action::Simulate);
                 }
@@ -208,6 +235,7 @@ fn controls(ui: &mut Ui, active: &ActiveCapture, state: &ScrollSessionState) -> 
                 OutputAction::Pin => Action::Output(Output::Pin),
                 OutputAction::Ask => Action::Output(Output::Ask),
                 OutputAction::Copy => Action::Output(Output::Copy),
+                OutputAction::Cancel => Action::Cancel,
             });
         }
     });
@@ -328,10 +356,28 @@ pub(crate) fn show(ui: &mut Ui, app: &mut PopperApp) {
     }
     let action = if cancel {
         Some(Action::Cancel)
+    } else if !active.saving && ui.shortcut_pressed(cpui::Shortcut::command('c')) {
+        Some(Action::Output(Output::Copy))
+    } else if !active.saving && ui.shortcut_pressed(cpui::Shortcut::command('s')) {
+        Some(Action::Save)
+    } else if !active.saving && ui.take_key(Key::Enter) {
+        Some(Action::Output(Output::Copy))
     } else {
         controls(ui, active, active.scroll.as_ref().unwrap())
     };
     if let Some(action) = action {
+        if matches!(action, Action::Cancel) {
+            let state = active.scroll.as_ref().unwrap();
+            if !state.stopped && state.progress.height > state.selection.height {
+                if let Err(e) = active.finish_scroll() {
+                    active.error = Some(e);
+                } else {
+                    active.error = Some("采集已停止，可输出或再次按 Esc 放弃".into());
+                }
+                ui.request_repaint();
+                return;
+            }
+        }
         active.error = None;
         let result = dispatch(ui, app, action);
         let active = app.capture.active.as_mut().unwrap();

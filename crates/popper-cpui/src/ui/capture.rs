@@ -387,15 +387,16 @@ fn overlay(p: &mut Painter, a: &ActiveCapture, v: &View) {
             label = fit;
         }
     }
-    let width = p.measure(Font::ui(12.), &label) + 14.;
-    let x = r.x.clamp(4., (v.w - 190.).max(4.));
+    let label_font = Font::mono(12.);
+    let width = p.measure(label_font, &label) + 14.;
+    let x = r.x.clamp(4., (v.w - width - 4.).max(4.));
     let y = (r.y - 28.).max(4.);
     p.rounded(
         Rect::new(x, y, width, 24.),
         4.,
         Color::hex(0x171b25).alpha(0.93),
     );
-    p.text(Font::ui(12.), (x + 7., y + 4.), label, Color::hex(0xf4f6fa));
+    p.text(label_font, (x + 7., y + 4.), label, Color::hex(0xf4f6fa));
 }
 
 fn lens_active(a: &ActiveCapture) -> bool {
@@ -482,16 +483,24 @@ fn magnifier(ui: &mut Ui, a: &mut ActiveCapture, v: &View) {
         .enumerate()
         {
             let font = Font::ui(12.);
+            let mono = Font::mono(12.);
             let c = Color::hex(0x171717);
             let top = y + 138. + 19. * i as f32;
             p.text(font, (x + 9., top), label, c);
-            p.text(font, (x + 121. - p.measure(font, &val), top), val, c)
+            p.text(mono, (x + 121. - p.measure(mono, &val), top), val, c)
         }
-        for (i, label) in ["按 Ctrl + C 复制色值", "按 Shift 切换 RGB/HEX"]
+        for (i, label) in [
+            if cfg!(target_os = "macos") {
+                "⌘C 复制色值"
+            } else {
+                "Ctrl+C 复制色值"
+            },
+            "Shift 切换 RGB/HEX",
+        ]
             .into_iter()
             .enumerate()
         {
-            let font = Font::ui(11.);
+            let font = Font::ui(12.);
             p.text(
                 font,
                 (
@@ -499,7 +508,7 @@ fn magnifier(ui: &mut Ui, a: &mut ActiveCapture, v: &View) {
                     y + 178. + 21. * i as f32,
                 ),
                 label,
-                Color::hex(0x999aa3),
+                Color::hex(0x525866),
             )
         }
     });
@@ -561,14 +570,20 @@ fn help(p: &mut Painter, a: &ActiveCapture, v: &View) {
     let mut rows = vec![];
     if a.selection.is_none() {
         rows.extend([
-            ("↑ ← ↓ →", "鼠标移动 1 像素"),
-            ("W A S D", "鼠标移动 1 像素"),
+            ("方向键 / WASD", "鼠标移动 1 像素"),
             ("wheel", "切换控件层级"),
             ("Esc", "退出截图"),
         ])
     } else {
         rows.extend([
-            ("Ctrl + 方向键", "向对应方向扩大选区 1 像素"),
+            (
+                if cfg!(target_os = "macos") {
+                    "⌘ + 方向键"
+                } else {
+                    "Ctrl + 方向键"
+                },
+                "向对应方向扩大选区 1 像素",
+            ),
             ("Shift + 方向键", "从对应方向缩小选区 1 像素"),
         ]);
         if a.tool == CaptureTool::Select {
@@ -664,11 +679,10 @@ fn save(ui: &mut Ui) {
             .filter("PNG 图片", &["png"]),
     );
 }
-fn dock(v: &View, selection: CaptureRect, selected: bool) -> Rect {
+fn dock(v: &View, selection: CaptureRect, _selected: bool) -> Rect {
     let r = v.rect(selection);
-    // 16 icons, optional delete, four compact controls and one divider.
-    let icons = if selected { 17. } else { 16. };
-    let w = 8. + icons * 29. + 4. * 27. + 5.;
+    // Keep all 21 button slots fixed so selecting an annotation never shifts the toolbar.
+    let w = 8. + 21. * 28. + 21. * 2. + 5.;
     Rect::new(
         r.x.clamp(12., (v.w - w - 12.).max(12.))
             .min((v.w - w).max(0.)),
@@ -678,26 +692,27 @@ fn dock(v: &View, selection: CaptureRect, selected: bool) -> Rect {
             (r.y - 62.).max(12.)
         },
         w,
-        37.,
+        36.,
     )
 }
-fn palette(r: Rect) -> Rect {
-    let w = 332.;
+fn palette(v: &View, r: Rect) -> Rect {
+    let w = 354.;
+    let x = (r.x + (r.w - w) / 2.).clamp(8., (v.w - w - 8.).max(8.));
     Rect::new(
-        r.x + (r.w - w) / 2.,
-        if r.y >= 37. {
-            r.y - 37.
+        x,
+        if r.y >= 42. {
+            r.y - 42.
         } else {
-            r.y + r.h + 4.
+            r.y + r.h + 6.
         },
         w,
-        35.,
+        36.,
     )
 }
 fn over_toolbar(a: &ActiveCapture, v: &View, (x, y): (f32, f32)) -> bool {
     a.selection.is_some_and(|r| {
         let bar = dock(v, r, a.selected_annotation.is_some());
-        bar.contains(x, y) || a.color_picker_open && palette(bar).contains(x, y)
+        bar.contains(x, y) || a.color_picker_open && palette(v, bar).contains(x, y)
     })
 }
 fn toolbar(ui: &mut Ui, a: &mut ActiveCapture, v: &View, selection: CaptureRect) -> Option<Output> {
@@ -707,11 +722,23 @@ fn toolbar(ui: &mut Ui, a: &mut ActiveCapture, v: &View, selection: CaptureRect)
     let mut out = None;
     let mut cancel = false;
     let mut saving = false;
-    ui.with_theme(capture_bar::theme(), |ui| {
+    let bar_theme = capture_bar::theme(&ui.theme());
+    let (sc_undo, sc_redo, sc_save, sc_pin, sc_copy) = if cfg!(target_os = "macos") {
+        ("撤销 ⌘Z", "重做 ⇧⌘Z", "保存 ⌘S", "贴图 ⌘T", "复制 Enter / ⌘C")
+    } else {
+        (
+            "撤销 Ctrl+Z",
+            "重做 Ctrl+Y",
+            "保存 Ctrl+S",
+            "贴图 Ctrl+T",
+            "复制 Enter / Ctrl+C",
+        )
+    };
+    ui.with_theme(bar_theme, |ui| {
         ui.row()
             .offset(r.x, r.y)
             .size(r.w, r.h)
-            .rounded(6)
+            .rounded(10)
             .shadow(10, 2, Color::hex(0).alpha(0.2))
             .children(|_| {});
         capture_bar::surface(ui, r, |ui| {
@@ -734,7 +761,7 @@ fn toolbar(ui: &mut Ui, a: &mut ActiveCapture, v: &View, selection: CaptureRect)
                 ui,
                 &mut a.line_width,
                 a.drag.is_some(),
-                Rect::new(r.x + 234., r.y + 5., 79., 25.),
+                Rect::new(r.x + 244., r.y + 4., 88., 28.),
             );
             if toggle {
                 a.color_picker_open = !a.color_picker_open;
@@ -742,13 +769,13 @@ fn toolbar(ui: &mut Ui, a: &mut ActiveCapture, v: &View, selection: CaptureRect)
             let mut action = |icon, name, disabled| {
                 tool_button(ui, Some(icon), name, false, disabled, None, None)
             };
-            if action(I::Undo, "撤销 Ctrl+Z", !a.annotations.can_undo()) {
+            if action(I::Undo, sc_undo, !a.annotations.can_undo()) {
                 history(a, false)
             }
-            if action(I::Redo, "重做 Ctrl+Y", !a.annotations.can_redo()) {
+            if action(I::Redo, sc_redo, !a.annotations.can_redo()) {
                 history(a, true)
             }
-            if selected && action(I::Trash, "删除标注", false) {
+            if action(I::Trash, "删除标注", !selected) && selected {
                 delete(a)
             }
             capture_bar::divider(ui);
@@ -778,20 +805,20 @@ fn toolbar(ui: &mut Ui, a: &mut ActiveCapture, v: &View, selection: CaptureRect)
             ) {
                 a.mode = CaptureMode::Recording
             }
-            saving = action(I::Download, "保存 Ctrl+S", false);
-            if action(I::Pin, "贴到屏幕 Ctrl+T", false) {
+            saving = action(I::Download, sc_save, false);
+            if action(I::Pin, sc_pin, false) {
                 out = Some(Output::Pin)
             }
             if action(I::MessageSquare, "问 AI", false) {
                 out = Some(Output::Ask)
             }
-            if action(I::Copy, "复制 Enter / Ctrl+C", false) {
+            if capture_bar::primary_tool_button(ui, I::Copy, sc_copy, false) {
                 out = Some(Output::Copy)
             }
-            cancel = action(I::Close, "取消 Esc", false);
+            cancel = tool_button(ui, Some(I::Close), "取消 Esc", false, false, None, None);
         });
         if a.color_picker_open {
-            capture_bar::surface(ui, palette(r), |ui| {
+            capture_bar::surface(ui, palette(v, r), |ui| {
                 if capture_bar::palette_contents(ui, &mut a.color, &mut a.color_hex_draft) {
                     a.color_picker_open = false;
                 }
@@ -799,7 +826,7 @@ fn toolbar(ui: &mut Ui, a: &mut ActiveCapture, v: &View, selection: CaptureRect)
         }
     });
     if cancel {
-        ui.request_close()
+        request_cancel(ui, a);
     }
     if saving {
         a.saving = true
@@ -850,6 +877,29 @@ fn cursor(a: &ActiveCapture, v: &View, pos: (f32, f32)) -> cpui::CursorIcon {
         },
     }
 }
+const CONFIRM_DISCARD_KEY: &str = "capture-confirm-discard";
+
+fn request_cancel(ui: &mut Ui, a: &mut ActiveCapture) {
+    if a.text_draft.is_some() {
+        a.text_draft = None;
+        a.shift_color_toggle = false;
+    } else if a.color_picker_open {
+        a.color_picker_open = false;
+    } else if a.selected_annotation.is_some() || a.tool != CaptureTool::Select {
+        a.selected_annotation = None;
+        a.tool = CaptureTool::Select;
+    } else if !a.annotations.is_empty()
+        && !ui.local_mut(CONFIRM_DISCARD_KEY, || false, |armed| {
+            std::mem::replace(armed, true)
+        })
+    {
+        a.error = Some("已有标注，再次按 Esc 或右键将放弃此次截图".into());
+    } else {
+        ui.local_mut(CONFIRM_DISCARD_KEY, || false, |armed| *armed = false);
+        ui.request_close();
+    }
+}
+
 fn interact(ui: &mut Ui, a: &mut ActiveCapture, v: &View) -> Option<Output> {
     use cpui::{
         KeyCode::{Char, Named},
@@ -865,27 +915,22 @@ fn interact(ui: &mut Ui, a: &mut ActiveCapture, v: &View) -> Option<Output> {
         }
         return None;
     }
-    if ui.take_key(Key::Escape)
-        || ui
-            .input()
-            .shortcuts
-            .iter()
-            .any(|k| k.key == Named(Key::Escape))
+    if ui.input().preedit.is_empty()
+        && (ui.take_key(Key::Escape)
+            || ui
+                .input()
+                .shortcuts
+                .iter()
+                .any(|k| k.key == Named(Key::Escape)))
     {
-        if a.text_draft.is_some() {
-            a.text_draft = None;
-            a.shift_color_toggle = false;
-            return None;
-        }
-        if a.color_picker_open {
-            a.color_picker_open = false;
-        } else {
-            ui.request_close();
-        }
+        request_cancel(ui, a);
         return None;
     }
     if a.saving {
         return None;
+    }
+    if ui.input().pressed && !ui.input().secondary && !ui.input().cancel {
+        ui.local_mut(CONFIRM_DISCARD_KEY, || false, |armed| *armed = false);
     }
     let error_rect = ui.local("capture-error", || None::<Rect>);
     let i = ui.input();
@@ -915,10 +960,17 @@ fn interact(ui: &mut Ui, a: &mut ActiveCapture, v: &View) -> Option<Output> {
                 finish_text(a);
                 a.selected_annotation = None;
                 a.tool = CaptureTool::Select;
+            } else if !a.annotations.is_empty()
+                && !ui.local_mut(CONFIRM_DISCARD_KEY, || false, |armed| {
+                    std::mem::replace(armed, true)
+                })
+            {
+                a.error = Some("已有标注，再次右键或按 Esc 将放弃此次截图".into());
             } else if capture::surface::secondary_button_down() {
                 ui.local_mut(PENDING, || false, |pending| *pending = true);
                 ui.request_repaint_after(Duration::from_millis(8));
             } else {
+                ui.local_mut(CONFIRM_DISCARD_KEY, || false, |armed| *armed = false);
                 ui.request_close()
             }
         }
@@ -995,10 +1047,15 @@ fn interact(ui: &mut Ui, a: &mut ActiveCapture, v: &View) -> Option<Output> {
     };
     let mut stepped = false;
     for &Shortcut { key, mods } in events {
-        if mods.alt || mods.cmd {
+        if mods.alt {
             continue;
         }
-        let ctrl = mods.ctrl || matches!(key, Named(Key::WordLeft | Key::WordRight));
+        let cmd = if cfg!(target_os = "macos") {
+            mods.cmd && !mods.ctrl
+        } else {
+            mods.ctrl && !mods.cmd
+        };
+        let ctrl = cmd || matches!(key, Named(Key::WordLeft | Key::WordRight));
         let plain = !ctrl && !mods.shift;
         let dir = match key {
             Named(Key::Left | Key::WordLeft) => (-1, 0),
@@ -1179,6 +1236,9 @@ pub(crate) fn show(ui: &mut Ui, app: &mut PopperApp) {
     };
     let blurred = !a.demo
         && !a.saving
+        && a.annotations.is_empty()
+        && a.selection.is_none()
+        && a.text_draft.is_none()
         && a.mode == CaptureMode::Frozen
         && !capture::surface::is_foreground(ui);
     let elapsed = ui.local_mut(
@@ -1300,11 +1360,13 @@ pub(crate) fn show(ui: &mut Ui, app: &mut PopperApp) {
                             .children_with_response(|ui| {
                                 ui.text(message).text_color(Color::hex(0xffffff));
                                 close = ui
-                                    .button("×")
+                                    .button("关闭错误提示")
+                                    .icon(IconName::Close)
+                                    .icon_only()
                                     .ghost()
                                     .small()
                                     .w(22)
-                                    .aria_label("关闭错误提示")
+                                    .tooltip("关闭错误提示")
                                     .clicked();
                             });
                         error_rect = Some(response.rect());

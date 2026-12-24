@@ -113,7 +113,7 @@ pub struct PinInteraction {
     pub object_drag: Option<(AnnotationPoint, bool, CaptureAnnotation)>,
     pub closing: bool,
     pub destroy: bool,
-    pub notice: Option<(&'static str, std::time::Instant)>,
+    pub notice: Option<(std::borrow::Cow<'static, str>, std::time::Instant)>,
 }
 
 pub struct PinWindowState {

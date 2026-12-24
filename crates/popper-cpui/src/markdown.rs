@@ -1,7 +1,4 @@
-use crate::{
-    platform,
-    theme::{self, PillTone},
-};
+use crate::{platform, theme};
 use cpui::{IconName, Ui};
 use pulldown_cmark::{CodeBlockKind, Event as E, Options, Parser, Tag as T, TagEnd};
 use std::time::{Duration, Instant};
@@ -141,7 +138,6 @@ fn inline(ui: &mut Ui<'_>, events: &[E], size: i32) {
     if events.is_empty() {
         return;
     }
-    let p = theme::palette(ui);
     let click = ui
         .rich_text(|t| {
             let (mut bold, mut italic, mut strike) = (0usize, 0usize, 0usize);
@@ -200,13 +196,9 @@ fn inline(ui: &mut Ui<'_>, events: &[E], size: i32) {
                     | E::Code(_) => plain(std::slice::from_ref(e)),
                     _ => continue,
                 };
-                if matches!(e, E::InlineMath(_)) {
-                    // A thin space gives the inline formula a narrow leading rule.
-                    t.text("\u{200a}").bg(p.accent_border);
-                }
                 let mut run = if let Some(key) = &link {
                     t.link(text, key.clone())
-                } else if matches!(e, E::Code(_)) {
+                } else if matches!(e, E::Code(_) | E::InlineMath(_)) {
                     t.code(text)
                 } else {
                     t.text(text)
@@ -214,14 +206,11 @@ fn inline(ui: &mut Ui<'_>, events: &[E], size: i32) {
                 if bold > 0 || size > 0 {
                     run = run.font_bold()
                 }
-                if italic > 0 {
+                if italic > 0 || matches!(e, E::InlineMath(_)) {
                     run = run.italic()
                 }
                 if strike > 0 {
                     run = run.line_through()
-                }
-                if matches!(e, E::InlineMath(_)) {
-                    run.bg(p.accent_soft);
                 }
             }
         })
@@ -232,13 +221,20 @@ fn inline(ui: &mut Ui<'_>, events: &[E], size: i32) {
         let _ = platform::open_external_url(&url);
     }
 }
-fn blocks(ui: &mut Ui<'_>, mut events: &[E], mut number: Option<u64>, header: bool, depth: u8) {
+fn blocks(
+    ui: &mut Ui<'_>,
+    mut events: &[E],
+    mut number: Option<u64>,
+    header: bool,
+    depth: u8,
+    code_index: &mut usize,
+) {
     if depth > 32 {
         ui.text(plain(events)).selectable();
         return;
     }
     let p = theme::palette(ui);
-    let accent = ui.theme().accent;
+    let border_strong = ui.theme().border_strong;
     while !events.is_empty() {
         let is_block = |e: &E| {
             matches!(
@@ -281,7 +277,7 @@ fn blocks(ui: &mut Ui<'_>, mut events: &[E], mut number: Option<u64>, header: bo
         };
         let inner = &events[1..n.max(1)];
         events = &events[n + 1..];
-        let render = |ui: &mut Ui<'_>| blocks(ui, inner, None, header, depth + 1);
+        let mut render = |ui: &mut Ui<'_>| blocks(ui, inner, None, header, depth + 1, code_index);
         match first {
             E::Rule => ui.separator(),
             E::DisplayMath(x) => {
@@ -290,25 +286,30 @@ fn blocks(ui: &mut Ui<'_>, mut events: &[E], mut number: Option<u64>, header: bo
                     .p(10)
                     .rounded_md()
                     .gap(8)
-                    .bg(p.accent_soft)
+                    .bg(p.code_bg)
                     .children(|ui| {
-                        ui.column().w(3).h_fill().bg(accent).children(|_| {});
+                        ui.column().w(3).h_fill().bg(border_strong).children(|_| {});
                         ui.text(format_math_unicode(x)).selectable().w_fill();
                     });
             }
             E::Start(T::Heading { level, .. }) => {
-                let size = [28, 24, 21, 18, 16, 14][*level as usize - 1];
+                let size = [20, 18, 16, 15, 14, 13][*level as usize - 1];
                 ui.column()
                     .w_fill()
+                    .pt(6)
+                    .pb(2)
                     .text_size(size)
                     .children(|ui| inline(ui, inner, size));
             }
             E::Start(T::CodeBlock(kind)) => {
+                let copy_key = ("code-copy", *code_index);
+                *code_index += 1;
                 ui.column()
                     .w_fill()
                     .bordered()
                     .bg(p.code_bg)
                     .rounded_md()
+                    .overflow_hidden()
                     .gap(0)
                     .children(|ui| {
                         let code = plain(inner);
@@ -320,26 +321,28 @@ fn blocks(ui: &mut Ui<'_>, mut events: &[E], mut number: Option<u64>, header: bo
                             .children(|ui| {
                                 let lang = match kind {
                                     CodeBlockKind::Fenced(lang) => {
-                                        lang.split_whitespace().next().unwrap_or("代码")
+                                        lang.split_whitespace().next().unwrap_or("")
                                     }
-                                    _ => "代码",
+                                    _ => "",
                                 };
-                                theme::pill(ui, lang, PillTone::Accent);
+                                if !lang.is_empty() {
+                                    ui.text(lang).text_sm().muted().mono();
+                                }
                                 ui.spacer();
                                 let copied = ui
-                                    .local("code-copy", || None::<Instant>)
+                                    .local(&copy_key, || None::<Instant>)
                                     .is_some_and(|end| end > Instant::now());
                                 let (icon, label) = if copied {
                                     (IconName::Check, "已复制")
                                 } else {
                                     (IconName::Copy, "复制")
                                 };
-                                if ui.button(label).icon(icon).small().ghost().clicked()
+                                if ui.button(label).icon(icon).small().ghost().w(76).clicked()
                                     && platform::copy_to_clipboard(Some(ui), &code).is_ok()
                                 {
                                     let delay = Duration::from_millis(1400);
                                     ui.local_mut(
-                                        "code-copy",
+                                        &copy_key,
                                         || None,
                                         |end| *end = Some(Instant::now() + delay),
                                     );
@@ -365,11 +368,11 @@ fn blocks(ui: &mut Ui<'_>, mut events: &[E], mut number: Option<u64>, header: bo
                     ui.column().w_fill().muted().gap(4).children(render);
                 });
             }
-            E::Start(T::List(start)) => blocks(ui, inner, *start, header, depth + 1),
+            E::Start(T::List(start)) => blocks(ui, inner, *start, header, depth + 1, code_index),
             E::Start(T::Item) => {
                 ui.row().w_fill().gap(5).children(|ui| {
                     if let Some(i) = &mut number {
-                        ui.text(format!("{i}."));
+                        ui.text(format!("{i}.")).tabular_nums(true);
                         *i = i.saturating_add(1)
                     } else if !matches!(inner.first(), Some(E::TaskListMarker(_))) {
                         ui.text("•");
@@ -378,24 +381,28 @@ fn blocks(ui: &mut Ui<'_>, mut events: &[E], mut number: Option<u64>, header: bo
                 });
             }
             E::Start(T::TableHead | T::TableRow) => {
-                ui.row()
-                    .w_fill()
-                    .when(matches!(first, E::Start(T::TableHead)), |r| {
-                        r.bg(p.header_bg)
-                    })
-                    .gap(0)
-                    .children(|ui| {
-                        blocks(
-                            ui,
-                            inner,
-                            None,
-                            matches!(first, E::Start(T::TableHead)),
-                            depth + 1,
-                        )
-                    });
+                ui.column().w_fill().gap(0).children(|ui| {
+                    ui.row()
+                        .w_fill()
+                        .when(matches!(first, E::Start(T::TableHead)), |r| {
+                            r.bg(p.header_bg)
+                        })
+                        .gap(0)
+                        .children(|ui| {
+                            blocks(
+                                ui,
+                                inner,
+                                None,
+                                matches!(first, E::Start(T::TableHead)),
+                                depth + 1,
+                                code_index,
+                            )
+                        });
+                    ui.separator();
+                });
             }
             E::Start(T::TableCell) => {
-                ui.column().w_fill().bordered().p(5).children(render);
+                ui.column().w_fill().px(10).py(6).children(render);
             }
             _ => render(ui),
         }
@@ -411,5 +418,6 @@ pub fn render_markdown(ui: &mut Ui<'_>, source: &str) {
         | Options::ENABLE_TASKLISTS
         | Options::ENABLE_MATH;
     let events = Parser::new_ext(source, opts).collect::<Vec<_>>();
-    blocks(ui, &events, None, false, 0)
+    let mut code_index = 0;
+    blocks(ui, &events, None, false, 0, &mut code_index)
 }
