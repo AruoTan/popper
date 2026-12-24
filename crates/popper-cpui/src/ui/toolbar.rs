@@ -53,7 +53,7 @@ impl ToolbarState {
         {
             (w, h)
         } else {
-            let scale = (settings.result.font_size as f32 / 14.0).max(1.0);
+            let scale = (crate::theme::GLOBAL_FONT_SIZE / 14.0).max(1.0);
             if self.ask_expanded {
                 (470, ((112.0 * scale).ceil() as i32).max(112))
             } else {

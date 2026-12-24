@@ -845,11 +845,6 @@ fn result(ui: &mut Ui<'_>, a: &mut PopperApp) {
         },
     );
     ui.separator();
-    setting(ui, "字体大小", "调整结果正文的字号", |ui| {
-        ui.slider(&mut r.font_size, 12..=24).w(160);
-        ui.text(format!("{} px", r.font_size));
-    });
-    ui.separator();
     setting(
         ui,
         "窗口尺寸记忆",
@@ -894,11 +889,6 @@ fn capture_hex(value: &str) -> Option<&str> {
 
 fn screen(ui: &mut Ui<'_>, a: &mut PopperApp) {
     use cpui::Color;
-    heading(
-        ui,
-        "截图与贴图",
-        "修改后立即生效。录入时按 Esc 可清空快捷键。",
-    );
     let st = &mut a.settings_ui;
     let mut next = a.public_settings.capture.clone();
     let defaults = CaptureSettings::default();

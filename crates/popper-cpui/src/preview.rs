@@ -212,7 +212,7 @@ impl cpui::App for View {
 impl View {
     fn save(&mut self, dir: &Path, name: &str, (w, h): (i32, i32)) -> Result<(), Error> {
         let mut target = cpui::Offscreen::new(w as f32, h as f32, 2.)?;
-        let (light, dark) = theme::themes(&self.app.public_settings);
+        let (light, dark) = theme::themes();
         let mut ctx = cpui::Context::new(if name.ends_with("-dark") { dark } else { light });
         for _ in 0..if matches!(name, "settings-add-provider" | "settings-action-editor") {
             24

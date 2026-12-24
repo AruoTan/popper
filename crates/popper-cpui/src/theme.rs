@@ -1,7 +1,9 @@
 use cpui::{Bitmap, Color, IconName, Theme, Ui};
 use std::sync::OnceLock;
 
-pub fn themes(settings: &popper_core::models::PublicSettings) -> (Theme, Theme) {
+pub const GLOBAL_FONT_SIZE: f32 = 13.;
+
+pub fn themes() -> (Theme, Theme) {
     let style = |base: Theme| {
         let dark = base.is_dark();
         let c = |light, night| Color::hex(if dark { night } else { light });
@@ -33,7 +35,7 @@ pub fn themes(settings: &popper_core::models::PublicSettings) -> (Theme, Theme) 
             shadow: c(0x141923, 0).alpha(if dark { 0.30 } else { 0.12 }),
             ..base
                 .compact()
-                .with_font_size(settings.result.font_size as f32)
+                .with_font_size(GLOBAL_FONT_SIZE)
                 .with_accent(accent)
         }
     };

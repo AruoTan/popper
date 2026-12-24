@@ -186,7 +186,7 @@ impl PopperApp {
         } else {
             platform::settings_window_options()
         };
-        let (light, dark) = theme::themes(&self.public_settings);
+        let (light, dark) = theme::themes();
         app.open_window(w, opts.themes(light, dark))
     }
     pub fn refresh_settings(&mut self, next: PublicSettings, waker: Option<cpui::Waker>) {
@@ -226,7 +226,7 @@ impl PopperApp {
         }
         if let Some(active) = &self.capture.active {
             let opts = platform::capture_window_options(active.screen, active.scale);
-            let (light, dark) = theme::themes(&self.public_settings);
+            let (light, dark) = theme::themes();
             app.open_window(window_capture(), opts.themes(light, dark));
         }
         Ok(())
@@ -260,7 +260,7 @@ impl PopperApp {
     fn open_pin(&self, app: &mut AppControl<'_>, id: &str) {
         self.sync_pin_visibility(app);
         if let Some(pin) = self.capture.pins.iter().find(|p| p.id == id) {
-            let (light, dark) = theme::themes(&self.public_settings);
+            let (light, dark) = theme::themes();
             let pad = ui::pin::SHADOW_PAD;
             let image = pin.logical_bounds();
             app.open_window(
@@ -287,12 +287,7 @@ impl PopperApp {
     ) -> bool {
         match result {
             Ok(next) => {
-                let changed = self.public_settings.result.font_size != next.result.font_size;
                 self.refresh_settings(next, Some(ui.waker()));
-                if changed {
-                    let (light, dark) = theme::themes(&self.public_settings);
-                    ui.set_themes(light, dark);
-                }
                 self.settings_ui.status.clear();
                 true
             }
@@ -314,7 +309,7 @@ impl PopperApp {
             self.initial_launch_flags.push(DesktopEvent::Settings);
             ui.request_repaint();
         } else {
-            let (light, dark) = theme::themes(&self.public_settings);
+            let (light, dark) = theme::themes();
             ui.open_window(
                 window_settings(),
                 platform::settings_window_options().themes(light, dark),
@@ -562,7 +557,7 @@ impl PopperApp {
             .map(|a| a.name.clone())
             .unwrap_or_else(|| action_id.into());
         let pinned = self.public_settings.result.default_pinned;
-        let (light, dark) = theme::themes(&self.public_settings);
+        let (light, dark) = theme::themes();
         let result = &self.public_settings.result;
         let is_dictionary = self
             .actions
@@ -644,7 +639,7 @@ impl PopperApp {
             return;
         }
         s.pending_window_open = false;
-        let (light, dark) = theme::themes(&self.public_settings);
+        let (light, dark) = theme::themes();
         if let Some(d) = s.dictionary.as_ref().filter(|d| d.mode == "dictionary") {
             if self.fonts.is_none() {
                 self.fonts = cpui::FontSystem::new(&cpui::FontSet::default()).ok();
@@ -1019,7 +1014,7 @@ impl App for PopperApp {
                 && self.capture.pins_visible
                 && !app.windows().contains(&bar)
             {
-                let (light, dark) = theme::themes(&self.public_settings);
+                let (light, dark) = theme::themes();
                 app.open_window(bar, ui::pin_toolbar::options(pin).themes(light, dark));
             } else if !pin.toolbar_visible && app.windows().contains(&bar) {
                 app.close_window(bar);
@@ -1035,11 +1030,8 @@ impl App for PopperApp {
             self.fonts = Some(ui.font_system().clone());
         }
         let current = ui.theme();
-        if (current.font_size - self.public_settings.result.font_size as f32 * current.text_scale)
-            .abs()
-            > 0.01
-        {
-            let (light, dark) = theme::themes(&self.public_settings);
+        if (current.font_size - theme::GLOBAL_FONT_SIZE * current.text_scale).abs() > 0.01 {
+            let (light, dark) = theme::themes();
             ui.set_themes(light, dark);
         }
         self.theme = Some(ui.theme());
